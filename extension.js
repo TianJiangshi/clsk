@@ -683,74 +683,279 @@ lib.element.player.CLSKZhongVideoFull = async function (characterName, duration)
         }
     };
     //背景及BGM配置
-    let _isPlayingBgm = false;
-    let _currentBgm = null;
-    const _music = {
-        lock: false,
-        enable() {
-            try {
-                this.lock = true;
-            } catch (e) {}
-        },
-        disable() {
-            try {
-                this.lock = false;
-            } catch (e) {}
-        }
-    };
-    const _audioLock = {
-        lockedBy: null,
-        lock(characterName) {
-            if (!this.lockedBy) {
-                this.lockedBy = characterName;
-                return true;
-            }
-            return this.lockedBy === characterName;
-        },
-        unlock(characterName) {
-            if (this.lockedBy === characterName) {
-                this.lockedBy = null;
-            }
-        }
-    };
-    lib.element.player.checkResourceExists = function (url) {
-        return new Promise((resolve) => {
-            const controller = new AbortController();
-            fetch(url, { method: 'HEAD', signal: controller.signal })
-            .then(res => resolve(res.ok))
-            .catch(() => resolve(false))
-            .finally(() => controller.abort());
-        });
-    };
-    //播放BGM
-    lib.element.player.cl_playBgm = async function (characterName, force = true, duration = 0, reset = true) {
-		if (!window.GF_bgmGuard) return;
-		if (!force && window.GF_bgmGuard.active && window.GF_bgmGuard.character && window.GF_bgmGuard.character !== characterName) return;
-		const bgmPath = lib.assetURL + "extension/错乱时空/音频/" + characterName + ".mp3";
-		if (!lib.config.originalGFBgmSrc) {
-			try { lib.config.originalGFBgmSrc = ui.backgroundMusic ? (ui.backgroundMusic.getAttribute('src') || ui.backgroundMusic.src) : ''; } catch (e) {}
-		}
-		// 已经在放同一首就不重置
-		const sameBgm = window.GF_bgmGuard.active && window.GF_bgmGuard.src === bgmPath;
-		if (reset !== false && !sameBgm) {
-			try { this.resetGFAll(true); } catch (e) {}
-		}
-		try {
-			window.GF_bgmGuard.set(bgmPath, characterName, true, true);
-			game.broadcastAll((path, charName) => {
-				if (window.GF_bgmGuard) window.GF_bgmGuard.set(path, charName);
-			}, bgmPath, characterName);
-			if (duration > 0) {
-				setTimeout(() => {
-					game.broadcastAll(() => {
-						if (window.GF_bgmGuard) window.GF_bgmGuard.stop();
-					});
-				}, duration);
+    window.cl_bgmGuard = window.cl_bgmGuard || (function () {
+	const guard = {
+		active: false,
+		src: null,
+		character: null,
+		expectedAbs: null,
+		restoreSrc: null,
+		_lastOwnSrc: null,
+		locked: false,
+		_interval: null,
+		_boundAudio: null,
+		_origPlayBackgroundMusic: null,
+		_origEnded: null,
+		_observer: null,
+		_start() {
+			if (this._interval) return;
+			const self = this;
+			this._interval = setInterval(function () {
+				try { self._tick(); } catch (e) { console.warn('cl_bgmGuard tick error', e); }
+			}, 250);
+		},
+		_stopLoop() {
+			if (this._interval) { clearInterval(this._interval); this._interval = null; }
+			if (this._observer) { try { this._observer.disconnect(); } catch (e) {} this._observer = null; }
+		},
+		_bindAudio(a) {
+			if (!a) return;
+			if (this._boundAudio === a) return;
+			this._boundAudio = a;
+			a.loop = true;
+			a.autoplay = true;
+			a.preload = 'auto';
+			if (!a.__clbgm_ended) {
+				a.__clbgm_ended = true;
+				a.addEventListener('ended', function () {
+					try {
+						if (!window.cl_bgmGuard || !window.cl_bgmGuard.active) return;
+						a.currentTime = 0;
+						a.play().catch(() => {});
+					} catch (e) {}
+				});
+				// 我们的BGM文件找不到就回退播放原来的BGM（不挡别人的）
+				a.addEventListener('error', function () {
+					try {
+						if (!window.cl_bgmGuard) return;
+						if (!window.cl_bgmGuard.active) return;
+						const exp = String(window.cl_bgmGuard.src || '');
+						const cur = String(a.getAttribute('src') || '');
+						if (exp && (cur === exp || cur === window.cl_bgmGuard.expectedAbs)) {
+							window.cl_bgmGuard.stop();
+						}
+					} catch (e) {}
+				});
 			}
-		} catch (e) {
-			console.warn('BGM播放失败:', e);
+			const setter = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'src');
+			if (setter && setter.set && !a.__clbgm_srcHooked) {
+				a.__clbgm_srcHooked = true;
+				const origSet = setter.set;
+				const origGet = setter.get;
+				try {
+					Object.defineProperty(a, 'src', {
+						get: function () { return origGet.call(this); },
+						set: function (v) {
+							const exp = this.__clbgm_expectedSrc;
+							const expAbs = this.__clbgm_expectedAbs;
+							if (exp && typeof v == 'string' && v !== exp && v !== expAbs && !v.startsWith('blob:')) {
+								origSet.call(this, exp);
+								this.loop = true;
+								this.load();
+								this.play().catch(() => {});
+								return;
+							}
+							origSet.call(this, v);
+						},
+						configurable: true,
+						enumerable: true,
+					});
+				} catch (e) {}
+			}
+		},
+		_tick() {
+			if (!this.active || !this.src) return;
+			const a = ui.backgroundMusic;
+			if (!a) return;
+			this._bindAudio(a);
+			let cur = '';
+			try { cur = String(a.src || a.getAttribute('src') || ''); } catch (e) {}
+			const target = String(this.expectedAbs || this.src);
+			if (cur && cur !== target && !cur.startsWith('blob:')) {
+				a.__clbgm_expectedSrc = this.src;
+				a.src = this.src;
+				a.loop = true;
+				a.autoplay = true;
+				a.load();
+				a.play().catch(() => {});
+			}
+			if (!a.loop) a.loop = true;
+		},
+		lock() { this.locked = true; },
+		unlock() { this.locked = false; },
+		set(path, character, force, self) {
+			if (!path) return;
+			if (this.locked && !self) return;
+			if (this.active && this.src === path) {
+				if (self) this.locked = true;
+				return;
+			}
+		if (this.active && this.src && !force) return;
+		// 接管前先记录当前正在播放的外来BGM作为还原目标
+		if (!this.active && ui.backgroundMusic) {
+			try {
+				const cur = ui.backgroundMusic.src || ui.backgroundMusic.getAttribute('src') || '';
+				if (cur && cur !== this._lastOwnSrc) this.restoreSrc = cur;
+			} catch (e) {}
 		}
+		this.src = path;
+		this._lastOwnSrc = path;
+		this.character = character || null;
+		this.active = true;
+		if (self) this.locked = true;
+			const a = ui.backgroundMusic;
+			if (a) {
+				this._bindAudio(a);
+				a.__clbgm_expectedSrc = path;
+				a.src = path;
+				this.expectedAbs = a.src;
+				a.__clbgm_expectedAbs = this.expectedAbs;
+				a.loop = true;
+				a.autoplay = true;
+				a.preload = 'auto';
+				a.load();
+				a.play().catch(() => {});
+			}
+			// 切歌
+			if (game.playBackgroundMusic && !this._origPlayBackgroundMusic) {
+				this._origPlayBackgroundMusic = game.playBackgroundMusic;
+				const self = this;
+				game.playBackgroundMusic = function () {
+					if (self.active) return;
+					return self._origPlayBackgroundMusic.apply(this, arguments);
+				};
+			}
+			if (!this._observer && window.MutationObserver) {
+				const self = this;
+				this._observer = new MutationObserver(function (mutations) {
+					for (const m of mutations) {
+						for (const node of m.addedNodes) {
+							if (node && node.nodeName == 'AUDIO' && node === ui.backgroundMusic) {
+								if (self.active && self.src && String(node.src || '') !== String(self.expectedAbs || '')) {
+									self._bindAudio(node);
+									node.__clbgm_expectedSrc = self.src;
+									node.__clbgm_expectedAbs = self.expectedAbs;
+									node.src = self.src;
+									node.loop = true;
+									node.load();
+									node.play().catch(() => {});
+								}
+							}
+						}
+					}
+				});
+				try { this._observer.observe(document.body, { childList: true, subtree: true }); }
+				catch (e) { try { this._observer.observe(ui.window, { childList: true, subtree: true }); } catch (e2) {} }
+			}
+			this._start();
+		},
+		stop() {
+			this.locked = false;
+			if (!this.active) return;
+			this.active = false;
+			this._stopLoop();
+			const a = ui.backgroundMusic;
+			if (a && window.cl_bgmSwitching) {
+				try { a.pause(); } catch (e) {}
+				a.__clbgm_expectedSrc = null;
+				a.__clbgm_expectedAbs = null;
+			} else if (a) {
+				try { a.pause(); } catch (e) {}
+				const back = this.restoreSrc || lib.config.originalclBgmSrc;
+				if (back) {
+					// 还原原来的BGM，找不到就回退默认设置里的BGM
+					let handled = false;
+					const fallbackDefault = function () {
+						if (handled) return;
+						handled = true;
+						try {
+							a.__clbgm_expectedSrc = null;
+							a.loop = false;
+							game.playBackgroundMusic();
+						} catch (e) {}
+					};
+					a.__clbgm_expectedSrc = null;
+					a.addEventListener('error', fallbackDefault, { once: true });
+					a.src = back;
+					a.loop = true;
+					a.load();
+					a.play().catch(() => {});
+				} else {
+					// 没有记录到原BGM就直接放默认设置里的BGM
+					a.__clbgm_expectedSrc = null;
+					try { game.playBackgroundMusic(); } catch (e) {}
+				}
+			}
+			if (this._origPlayBackgroundMusic && game) {
+				game.playBackgroundMusic = this._origPlayBackgroundMusic;
+				this._origPlayBackgroundMusic = null;
+			}
+			this.src = null;
+			this.character = null;
+			this.expectedAbs = null;
+		},
 	};
+	return guard;
+})();
+// 总开关
+window.cl_guardStopAll = function () {
+	try { window.cl_bgmGuard.stop(); } catch (e) {}
+	try { window.cl_bgGuard.stop(); } catch (e) {}
+};
+// 手动解锁允许别人的背景和BGM切进来
+window.cl_guardUnlockAll = function () {
+	try { window.cl_bgmGuard.unlock(); } catch (e) {}
+	try { window.cl_bgGuard.unlock(); } catch (e) {}
+};
+window.cl_guardState = function () {
+	return {
+		bgm: window.cl_bgmGuard.active,
+		bgmLocked: window.cl_bgmGuard.locked,
+		bgmSrc: window.cl_bgmGuard.src,
+		bg: window.cl_bgGuard.active,
+		bgLocked: window.cl_bgGuard.locked,
+		bgSrc: window.cl_bgGuard.src,
+	};
+};
+lib.element.player.checkResourceExists = function (url) {
+	return new Promise((resolve) => {
+		const controller = new AbortController();
+		fetch(url, { method: 'HEAD', signal: controller.signal })
+		.then(res => resolve(res.ok))
+		.catch(() => resolve(false))
+		.finally(() => controller.abort());
+	});
+};
+
+//播放BGM
+lib.element.player.cl_playBgm = async function (characterName, force = true, duration = 0, reset = true) {
+	if (!window.cl_bgmGuard) return;
+	if (!force && window.cl_bgmGuard.active && window.cl_bgmGuard.character && window.cl_bgmGuard.character !== characterName) return;
+	const bgmPath = lib.assetURL + "extension/错乱时空/音频/" + characterName + ".mp3";
+	if (!lib.config.originalclBgmSrc) {
+		try { lib.config.originalclBgmSrc = ui.backgroundMusic ? (ui.backgroundMusic.getAttribute('src') || ui.backgroundMusic.src) : ''; } catch (e) {}
+	}
+	// 已经在放同一首就不重置
+	const sameBgm = window.cl_bgmGuard.active && window.cl_bgmGuard.src === bgmPath;
+	if (reset !== false && !sameBgm) {
+		try { this.resetclAll(true); } catch (e) {}
+	}
+	try {
+		window.cl_bgmGuard.set(bgmPath, characterName, true, true);
+		game.broadcastAll((path, charName) => {
+			if (window.cl_bgmGuard) window.cl_bgmGuard.set(path, charName);
+		}, bgmPath, characterName);
+		if (duration > 0) {
+			setTimeout(() => {
+				game.broadcastAll(() => {
+					if (window.cl_bgmGuard) window.cl_bgmGuard.stop();
+				});
+			}, duration);
+		}
+	} catch (e) {
+		console.warn('BGM播放失败:', e);
+	}
+};
     //切换背景
     lib.element.player.changeBackground = async function (characterName) {
         try {
@@ -2713,7 +2918,7 @@ var bag = {
         info: '装备后，体力与体力上限+3，出牌阶段限2次，你可以对一名其他角色造成一点雷电伤害并弃置其一张牌。',
         type: 'equip', 
         equipSlot: 'treasure', 
-        isTwoHanded: true, 
+        isTwoHanded: false, 
         canLay: false, 
         rarity: 'legendary',
         price: 1000, 
@@ -2728,7 +2933,7 @@ var bag = {
         info: '装备后，游戏开始时所有角色获得两张“棋子”',
         type: 'equip', 
         equipSlot: 'treasure', 
-        isTwoHanded: true, 
+        isTwoHanded: false, 
         canLay: false, 
         rarity: 'legendary',
         price: 1000, 
@@ -7614,7 +7819,6 @@ game.clskRenderTaskList = function(type) {
 		  "错乱时空和末日浩劫进行了联动，末日浩劫的武将将会出现在肉鸽模式中。",
 		  "SP德克萨斯在军争用剑雨滂沱收割残血后，将会化身袁绍。",
 		  "等玛恩纳看完报纸，一切都会好起来的。",
-		  "能用牌击杀摆烂的猫的方式只有决斗，不然你就用直伤和流失体力吧。",
 		  "乌尔比安在有魏势力角色包养的情况下战斗力跟boss一样。",
 		  "双击本扩展的武将，可在武将简介界面查看武将的面板，快速了解这个武将的定位。",
 		  "源·天将士投影姆西斯哈结晶时，需要将姆西斯哈放在首位，被咬只是正常现象。",
@@ -7728,7 +7932,7 @@ game.clskRenderTaskList = function(type) {
                 })
             };
     window.cl_ranshao = function () {
-                var tipname='造成的伤害减半，回合结束时流失X点的体力并增加一个“燃”标记（至多为4），X为“燃”标记数量的一半。';
+                var tipname='造成的无属性伤害减半，回合结束时流失X点的体力并增加一个“燃”标记（至多为4），X为“燃”标记数量的一半。';
                 var id=0;
                 var dibeijing = ui.create.div('.cl_jieshaobeijing', document.body);
                 dibeijing.style.zIndex = 75;
@@ -7748,7 +7952,7 @@ game.clskRenderTaskList = function(type) {
                 })
             };
     window.cl_wudi = function () {
-                var tipname='免疫所有伤害且不成为任何牌的目标';
+                var tipname='免疫所有伤害和体力流失且不成为任何牌的目标';
                 var id=0;
                 var dibeijing = ui.create.div('.cl_jieshaobeijing', document.body);
                 dibeijing.style.zIndex = 75;
@@ -9465,10 +9669,15 @@ Object.defineProperty(game, 'over', {
 		    msg:'des:该武将暂未解锁，解锁条件：抽奖或商城',
 		},
 		'超神圣龙':{
-		    info:["none","shen",4,["天殇","星灭"],["des:生存能力：B，攻击强度：A+，辅助能力：S，杂耍能力：B+。<br>该武将可提升命座。<br><li>一命效果：该武将解锁。<br><li>二命效果：技能【天殇】效果提升。<br><li>三命效果：技能【天殇】效果再次提升。<br><li>四命效果：该武将初始体力+1。<br><li>五命效果：技能【星灭】效果再次提升。<br><li>六命效果：技能【星灭】效果再次提升。<br><li>当前命座："+`${lib.config.clsk_jswj.超神圣龙_mingzuo||0}`,"ext:错乱时空/超神圣龙.jpg"]],
+		    info:["none","shen",4,["天殇","星灭"],["des:生存能力：B，攻击强度：A+，辅助能力：S，杂耍能力：B+。<br>该武将可提升命座。<br><li>一命效果：该武将解锁。<br><li>二命效果：技能【天殇】效果提升。<br><li>三命效果：技能【天殇】效果再次提升。<br><li>四命效果：该武将初始体力+1。<br><li>五命效果：技能【星灭】效果提升。<br><li>六命效果：技能【星灭】效果再次提升。<br><li>当前命座："+`${lib.config.clsk_jswj.超神圣龙_mingzuo||0}`,"ext:错乱时空/超神圣龙.jpg"]],
 		    pack:'错乱时空',
 		    msg:'des:该武将暂未解锁，解锁条件：抽奖或商城',
 		},
+		'SP塔露拉':{
+		   info:["female","wu",4,["我即火焰","阂断骤雪","日冕重烈"],["zhu","des:生存能力：S，攻击强度：S，辅助能力：A+，杂耍能力：A+","ext:错乱时空/SP塔露拉.jpg"]],
+		   pack:'错乱时空',
+		   msg:'des:该武将暂未解锁，解锁条件：击败BOSS杀戮之塔',
+	   },
 	};
 	var character=lib.clsk_jswj_character;
 	for(var i in character){
@@ -9503,7 +9712,7 @@ Object.defineProperty(game, 'over', {
 	   庄方宜_mingzuo:1,
 	},
     //皮肤
-    game.cl_skin=["阿米娅","蕾缪安","SP惊蛰","星宫六喰","夜刀神十香","氷芽川四糸乃","SP姆西斯哈","陈千语","凋灵","蝶恋花·潘多拉","通灵始祖·究","无上神·无敌","新迷迭香"],
+    game.cl_skin=["阿米娅","蕾缪安","SP惊蛰","星宫六喰","夜刀神十香","氷芽川四糸乃","SP姆西斯哈","陈千语","凋灵","蝶恋花·潘多拉","通灵始祖·究","无上神·无敌","新生迷迭香","无前吕布","颉","谋岁望"],
  game.clsk_getPlayerSkinPath=function(player) {
      if (!player || !player.node || !player.node.avatar) return "";
      const bgStr = player.node.avatar.style.backgroundImage;
@@ -9512,11 +9721,11 @@ Object.defineProperty(game, 'over', {
      return match[1];
  }
     //bgm
-    game.clsk_cbgm=["庄方宜","猪猪侠"];
+    game.clsk_cbgm=["庄方宜","猪猪侠","SP塔露拉"];
     //出场台词
-    game.clsk_caudio=["无敌","罪鸽子","法纳斯"]
+    game.clsk_caudio=["无敌","罪鸽子","法纳斯","无前吕布","谋岁望"]
     //特殊死亡语音
-    game.clsk_daudio=["无上神·无敌"]
+    game.clsk_daudio=["无上神·无敌","传承赵云"]
     game.wulingjuexing={
        jin:false,
        mu:false,
@@ -9719,6 +9928,59 @@ Object.defineProperty(game, 'over', {
             return _tempBanSkill.apply(this, arguments);
         };
     })();
+    function CL_lvdaoRegister(skillObj) {
+	if (skillObj.init2 && skillObj.init2._clLvdao) return;
+	const oldInit2 = skillObj.init2;
+	const init2 = function (player, skill) {
+		if (player) {
+			player._cl_lvdao_owned = player._cl_lvdao_owned || [];
+			if (player._cl_lvdao_owned.indexOf(skill) < 0) player._cl_lvdao_owned.push(skill);
+		}
+		if (typeof oldInit2 == 'function') return oldInit2.apply(this, arguments);
+	};
+	init2._clLvdao = true;
+	skillObj.init2 = init2;
+}
+
+function CL_lvdaoGuard() {
+	const proto = lib.element && lib.element.player;
+	if (!proto || (proto.update && proto.update._clLvdaoGuard)) return;
+	const original = proto.update;
+	if (typeof original != 'function') return;
+	const wrapped = function () {
+		try {
+			const owned = this._cl_lvdao_owned;
+			if (owned && owned.length) {
+				for (const name of owned) {
+					if (!lib.skill[name]) continue;
+					if (this.skills.includes(name)) continue;
+					if (this.hiddenSkills && this.hiddenSkills.includes(name)) continue;
+					if (this.invisibleSkills && this.invisibleSkills.includes(name)) continue;
+					this.addSkill(name);
+				}
+			}
+		} catch (e) { }
+		return original.apply(this, arguments);
+	};
+	wrapped._clLvdaoGuard = true;
+	proto.update = wrapped;
+}
+CL_lvdaoGuard();
+const sk = lib.skill || {};
+lib.skill = new Proxy(sk, {
+	set(target, skillName, skillObj) {
+		if (skillObj && skillObj.gelvdao == true) {
+			skillObj.charlotte = true;
+			skillObj.fixed = true;
+			skillObj.superCharlotte = true;
+			skillObj.persevereSkill = true;
+			CL_lvdaoRegister(skillObj);
+		}
+		target[skillName] = skillObj;
+		return true;
+	},
+	
+});
     
     //播放特效适配（一中杀）
  lib.element.player.playEffectCL = function () {
@@ -10465,6 +10727,390 @@ let finalOwner = owner;
 		    if(!player.soulhp)player.soulhp=4;
 		}
 	};
+	lib.element.player.initSui = async function() {
+    var player = this;
+    if (player.group == "cl_sui") {
+        game.broadcastAll(function (player) {
+            var identity = player.node.identity;
+
+            identity.innerHTML = lib.getSuiHTML('岁', 'suiInkLong');
+
+            identity.style.background = 'none';
+            identity.style.backgroundColor = 'transparent';
+            identity.style.color = 'transparent';
+            identity.style.textShadow = 'none';
+            identity.style.border = 'none';
+            identity.style.boxShadow = 'none';
+        }, player);
+    }
+};
+    //塔露拉适配
+    lib.element.player.cl_ranshao = function () {
+    var next = game.createEvent("cl_ranshao");
+    next.player = this;          
+    next.num = undefined;
+    next.source = undefined;
+    next.type = "set";
+    next.effect="cl_ranshao";
+    for (var i = 0; i < arguments.length; i++) {
+        var a = arguments[i];
+        if (typeof a == "number") {
+            next.num = a;
+        } else if (get.itemtype(a) == "player") {
+            next.source = a;
+        } else if (typeof a == "string") {
+            next.type = a;
+        }
+    }
+    if (next.num === undefined) next.num = 1;
+    next.setContent("cl_ranshao");
+    return next;
+};
+    lib.element.content.cl_ranshao=function(){
+       event.trigger("cl_yichangzhuangtai");
+       if(player.hasSkill("燃烧")){
+           if(event.type=="set")return;
+           if(event.type=="add"){
+              if(player.storage.燃烧+event.num<=4)player.storage.燃烧+=event.num;
+              else player.storage.燃烧=4;
+           }
+           if(event.type=="ex"){
+              player.storage.燃烧+=event.num;
+           }
+           player.syncStorage("燃烧");
+       }else{
+          player.addSkill("燃烧");
+          if(event.num){
+             player.storage.燃烧=event.num;
+             player.syncStorage("燃烧");
+          }
+       }
+    };
+    //祀适配
+    lib.element.player.cl_hanleng = function () {
+    var next = game.createEvent("cl_hanleng");
+    next.player = this;          
+    next.num = undefined;
+    next.source = undefined;
+    next.type = "set";
+    next.effect="cl_hanleng";
+    for (var i = 0; i < arguments.length; i++) {
+        var a = arguments[i];
+        if (typeof a == "number") {
+            next.num = a;
+        } else if (get.itemtype(a) == "player") {
+            next.source = a;
+        } else if (typeof a == "string") {
+            next.type = a;
+        }
+    }
+    if (next.num === undefined) next.num = 1;
+    next.setContent("cl_hanleng");
+    return next;
+};
+    lib.element.content.cl_hanleng=function(){
+       event.trigger("cl_yichangzhuangtai");
+       if(player.hasSkill("寒冷")){
+           if(event.type=="add"){
+              player.storage.寒冷+=event.num;
+              player.syncStorage("寒冷");
+           };
+           if(event.type=="set"){
+              player.cl_dongjie(event.num,event.source);
+           }
+       }else{
+          player.addSkill("寒冷");
+          if(event.num){
+             player.storage.寒冷=event.num;
+             player.syncStorage("寒冷");
+          }
+       }
+    };
+    lib.element.player.cl_dongjie = function () {
+    var next = game.createEvent("cl_dongjie");
+    next.player = this;          
+    next.num = undefined;
+    next.source = undefined;
+    next.type = "set";
+    next.effect="cl_dongjie";
+    for (var i = 0; i < arguments.length; i++) {
+        var a = arguments[i];
+        if (typeof a == "number") {
+            next.num = a;
+        } else if (get.itemtype(a) == "player") {
+            next.source = a;
+        } else if (typeof a == "string") {
+            next.type = a;
+        }
+    }
+    if (next.num === undefined) next.num = 1;
+    next.setContent("cl_dongjie");
+    return next;
+};
+    lib.element.content.cl_dongjie=function(){
+       event.trigger("cl_yichangzhuangtai");
+       if(player.hasSkill("冻结")){
+           if(event.type=="set"){
+              if(event.num<=player.storage.冻结)return;
+              player.storage.冻结=event.num;
+           };
+           if(event.type=="add"){
+              player.storage.冻结+=event.num;
+           }
+           player.syncStorage("冻结");
+       }else{
+         player.storage.寒冷=0;
+         player.syncStorage('寒冷');
+         player.removeSkill('寒冷');
+         player.addSkill('冻结');
+          if(event.num){
+             player.storage.冻结=event.num;
+             player.syncStorage("冻结");
+          }
+       }
+    };
+    lib.element.player.cl_zhicai = function () {
+    var next = game.createEvent("cl_zhicai");
+    next.player = this;          
+    next.num = undefined;
+    next.source = undefined;
+    next.type = "set";
+    next.effect="cl_zhicai";
+    for (var i = 0; i < arguments.length; i++) {
+        var a = arguments[i];
+        if (typeof a == "number") {
+            next.num = a;
+        } else if (get.itemtype(a) == "player") {
+            next.source = a;
+        } else if (typeof a == "string") {
+            next.type = a;
+        }
+    }
+    if (next.num === undefined) next.num = 1;
+    next.setContent("cl_zhicai");
+    return next;
+};
+    lib.element.content.cl_zhicai=function(){
+       event.trigger("cl_yichangzhuangtai");
+       if(player.hasSkill("制裁")){
+           if(event.type=="set"){
+              if(event.num<=player.storage.制裁)return;
+              player.storage.制裁=event.num;
+           };
+           if(event.type=="add"){
+              player.storage.制裁+=event.num;
+           }
+           player.syncStorage("制裁");
+       }else{
+         player.addSkill('制裁');
+          if(event.num){
+             player.storage.制裁=event.num;
+             player.syncStorage("制裁");
+          }
+       }
+    };
+    lib.element.player.cl_shufu = function () {
+    var next = game.createEvent("cl_shufu");
+    next.player = this;          
+    next.num = undefined;
+    next.source = undefined;
+    next.type = "set";
+    next.effect="cl_shufu";
+    for (var i = 0; i < arguments.length; i++) {
+        var a = arguments[i];
+        if (typeof a == "number") {
+            next.num = a;
+        } else if (get.itemtype(a) == "player") {
+            next.source = a;
+        } else if (typeof a == "string") {
+            next.type = a;
+        }
+    }
+    if (next.num === undefined) next.num = 1;
+    next.setContent("cl_shufu");
+    return next;
+};
+    lib.element.content.cl_shufu=function(){
+       event.trigger("cl_yichangzhuangtai");
+       if(player.hasSkill("束缚")){
+           if(event.type=="set"){
+              if(event.num<=player.storage.束缚)return;
+              player.storage.束缚=event.num;
+           };
+           if(event.type=="add"){
+              player.storage.束缚+=event.num;
+           }
+           player.syncStorage("束缚");
+       }else{
+         player.addSkill('束缚');
+          if(event.num){
+             player.storage.束缚=event.num;
+             player.syncStorage("束缚");
+          }
+       }
+    };
+    lib.element.player.cl_mabi = function () {
+    var next = game.createEvent("cl_mabi");
+    next.player = this;          
+    next.num = undefined;
+    next.source = undefined;
+    next.type = "set";
+    next.effect="cl_mabi";
+    for (var i = 0; i < arguments.length; i++) {
+        var a = arguments[i];
+        if (typeof a == "number") {
+            next.num = a;
+        } else if (get.itemtype(a) == "player") {
+            next.source = a;
+        } else if (typeof a == "string") {
+            next.type = a;
+        }
+    }
+    if (next.num === undefined) next.num = 1;
+    next.setContent("cl_mabi");
+    return next;
+};
+    lib.element.content.cl_mabi=function(){
+       event.trigger("cl_yichangzhuangtai");
+       if(player.hasSkill("麻痹")){
+           if(event.type=="set"){
+              if(event.num<=player.storage.麻痹)return;
+              player.storage.麻痹=event.num;
+           };
+           if(event.type=="add"){
+              player.storage.麻痹+=event.num;
+           }
+           player.syncStorage("麻痹");
+       }else{
+         player.addSkill('麻痹');
+          if(event.num){
+             player.storage.麻痹=event.num;
+             player.syncStorage("麻痹");
+          }
+       }
+    };
+    lib.element.player.cl_liuxue = function () {
+    var next = game.createEvent("cl_liuxue");
+    next.player = this;          
+    next.num = undefined;
+    next.source = undefined;
+    next.type = "set";
+    next.effect="cl_liuxue";
+    for (var i = 0; i < arguments.length; i++) {
+        var a = arguments[i];
+        if (typeof a == "number") {
+            next.num = a;
+        } else if (get.itemtype(a) == "player") {
+            next.source = a;
+        } else if (typeof a == "string") {
+            next.type = a;
+        }
+    }
+    if (next.num === undefined) next.num = 1;
+    next.setContent("cl_liuxue");
+    return next;
+};
+    lib.element.content.cl_liuxue=function(){
+       event.trigger("cl_yichangzhuangtai");
+       if(player.hasSkill("流血")){
+           if(event.type=="set"){
+              if(event.num<=player.storage.流血)return;
+              player.storage.流血=event.num;
+           };
+           if(event.type=="add"){
+              player.storage.流血+=event.num;
+           }
+           player.syncStorage("流血");
+       }else{
+         player.addSkill('流血');
+          if(event.num){
+             player.storage.流血=event.num;
+             player.syncStorage("流血");
+          }
+       }
+    };
+    lib.element.player.cl_jiaoxie = function (a,b) {
+    var next = game.createEvent("cl_jiaoxie");
+    next.player = this;          
+    next.num = undefined;
+    next.source = undefined||a;
+    next.time = b;
+    next.effect="cl_jiaoxie";
+    next.setContent("cl_jiaoxie");
+    return next;
+};
+    lib.element.content.cl_jiaoxie=function(){
+       event.trigger("cl_yichangzhuangtai");
+       player.addTempSkill('缴械',event.time);
+    };
+    lib.element.player.cl_banrecover = function () {
+    var next = game.createEvent("cl_banrecover");
+    next.player = this;          
+    next.num = undefined;
+    next.source = undefined;
+    next.type = "set";
+    next.effect="cl_banrecover";
+    for (var i = 0; i < arguments.length; i++) {
+        var a = arguments[i];
+        if (typeof a == "number") {
+            next.num = a;
+        } else if (get.itemtype(a) == "player") {
+            next.source = a;
+        } else if (typeof a == "string") {
+            next.type = a;
+        }
+    }
+    if (next.num === undefined) next.num = 1;
+    next.setContent("cl_banrecover");
+    return next;
+};
+    lib.element.content.cl_banrecover=function(){
+       event.trigger("cl_yichangzhuangtai");
+       if(player.hasSkill("回复封锁")){
+           if(event.type=="set"){
+              if(event.num<=player.storage.回复封锁)return;
+              player.storage.回复封锁=event.num;
+           };
+           if(event.type=="add"){
+              player.storage.回复封锁+=event.num;
+           }
+           player.syncStorage("回复封锁");
+       }else{
+         player.addSkill('回复封锁');
+          if(event.num){
+             player.storage.回复封锁=event.num;
+             player.syncStorage("回复封锁");
+          }
+       }
+    };
+    lib.element.player.cl_xishoudebuff = function () {
+    var next = game.createEvent("cl_xishoudebuff");
+    next.player = this;          
+    next.source = undefined;
+    for (var i = 0; i < arguments.length; i++) {
+        var a = arguments[i];
+        if (typeof a == "number") {
+            next.num = a;
+        } else if (get.itemtype(a) == "player") {
+            next.source = a;
+        } 
+    }
+    next.setContent("cl_xishoudebuff");
+    return next;
+};
+    lib.element.content.cl_xishoudebuff=function(){
+        var list=["燃烧","寒冷","冻结","制裁","束缚","麻痹","流血","缴械","回复封锁"];
+        var num=0;
+        for(var i of list){
+            if(typeof player.storage[i]=="number")num+=player.storage[i];
+            delete player.storage[i];
+            if(player.hasSkill(i)){
+               if(player.hasSkill("缴械"))num++;
+               player.removeSkill(i);
+            }
+        }
+        return num;
+    };
 // ==============================
 //瞬发技按钮 抄袭鸽子后魔改版
 
@@ -11003,7 +11649,8 @@ for (var i in character) {
 	lib.element.player.inits.add(function(player) {
 		lib.element.player.initLock.apply(player);
 		lib.element.player.initSoul.apply(player);
-		lib.element.player.kuilong.apply(player)
+		lib.element.player.kuilong.apply(player);
+		lib.element.player.initSui.apply(player);
 	});
     lib.element.player.soulDamage=function(){
         var next = game.createEvent('soulDamage');
@@ -12492,6 +13139,10 @@ if (this._clMode == 'auto2' && this._clTrueMe && !this._clTrueMe.isAlive()) retu
                 color: "#FFFF33",
                 nature: "glodenmm",
     });
+    lib.namePrefix.set("新生", {
+                color: "#FFFF33",
+                nature: "glodenmm",
+    });
     lib.namePrefix.set("慢", {
                 color: "#CCCCCC",
                 nature: "ice",
@@ -12500,6 +13151,33 @@ if (this._clMode == 'auto2' && this._clTrueMe && !this._clTrueMe.isAlive()) retu
                 color: "#9F001D",
                 nature: "fire",
     });
+    lib.namePrefix.set('无前', { color: '#A80000', nature: 'firemm' });
+    lib.namePrefix.set('谋岁', { color: '#1A1A1A', nature: 'firemm' });
+lib.getSuiHTML = (text, svgId) => `<span style="position:relative;display:inline-block;font-weight:900;color:#FFF5C3;background:linear-gradient(180deg,#FFFFFF 0%,#FFD700 25%,#FF1100 55%,#DAA520 80%,#B81D1D 100%);-webkit-background-clip:text;background-clip:text;-webkit-text-fill-color:transparent;-webkit-text-stroke:0.6px #FFF5C3;z-index:1;">
+    <svg viewBox="0 0 100 100" style="position:absolute;top:50%;left:50%;width:200%;height:200%;transform:translate(-50%,-50%);z-index:-1;pointer-events:none;">
+        <defs>
+            <radialGradient id="${svgId}" cx="50%" cy="50%" r="50%">
+                <stop offset="0%" stop-color="#B81D1D" stop-opacity="0.9"/>
+                <stop offset="60%" stop-color="#6B0000" stop-opacity="0.6"/>
+                <stop offset="100%" stop-color="#2B0000" stop-opacity="0"/>
+            </radialGradient>
+        </defs>
+        <g>
+            <animateTransform attributeName="transform" type="rotate" from="0 50 50" to="360 50 50" dur="12s" repeatCount="indefinite" />
+            <circle cx="50" cy="50" r="45" fill="url(#${svgId})" />
+            <path d="M50 5 A45 45 0 1 1 5 50" fill="none" stroke="#B81D1D" stroke-width="3" stroke-linecap="round" stroke-dasharray="15 8 30 10" opacity="0.7"/>
+            <path d="M95 50 A45 45 0 1 1 50 95" fill="none" stroke="#8B0000" stroke-width="2" stroke-linecap="round" stroke-dasharray="20 10 10 5" opacity="0.6"/>
+            <path d="M25 15 A40 40 0 1 1 15 75" fill="none" stroke="#FF1100" stroke-width="1.5" stroke-linecap="round" stroke-dasharray="8 12 25 5" opacity="0.4"/>
+        </g>
+    </svg>
+    ${text}
+</span>`;
+
+game.addGroup('cl_sui', 
+    lib.getSuiHTML('岁', 'suiInkLong'),   // 长名称
+    lib.getSuiHTML('岁', 'suiInkShort'),  // 短名称
+    { color: "#B81D1D" }
+);
     lib.gl_custom.mp.push(function(player){
 if(player.name=='谋孙悟空') return {gl_mp:0,gl_maxMp:2,type:'tengyun',color:'linear-gradient(#ffffff, #cccccc)',color2:'linear-gradient(#ff0000, #cc00ff)'}
 })
@@ -12772,8 +13450,10 @@ lib.gl_custom.cards.push(function(player,list){
         "推进之王":["推进之王","SP推进之王"],
         "玛恩纳":["玛恩纳","疾光玛恩纳"],
         "cl_神赵云":["cl_神赵云","魔赵云","传承赵云"],
-        "蓝染惣右介":["蓝染惣右介","界蓝染惣右介"],
-        "迷迭香":["迷迭香","新迷迭香","新迷迭香"],
+        "蓝染惣右介":["蓝染惣右介","界蓝染惣右介","新蓝染惣右介"],
+        "迷迭香":["迷迭香","新迷迭香"],
+        "史尔特尔":["史尔特尔","界史尔特尔","SP史尔特尔"],
+        "望":["望","谋岁望"],
     },
     character:{
             "推进之王":["female","qun",4,["冲锋","碎颅击"],["zhu","des:生存能力：B，攻击强度：A，辅助能力：C，杂耍能力：C"]],
@@ -12844,7 +13524,7 @@ lib.gl_custom.cards.push(function(player,list){
             "小智":["male","shu",4,["精灵球","收服"],["zhu","des:生存能力：B+，攻击强度：B+，辅助能力：B+，杂耍能力：A"]],
             "喜羊羊":["male","qun",3,["超能铃铛"],["zhu","des:生存能力：B    攻击强度：C+   辅助能力：C+   杂耍能力：C+"]],
             "界史尔特尔":["female","shu",4,["lieyanmojian","不死余烬","熔核巨影","诸神黄昏"],["des:生存能力：S   攻击强度：S+   辅助能力：C   杂耍能力：C+"]],
-            "界蓝染惣右介":["male","wei",4,["bmby","lhp","jhsy","hgfs"],["zhu","des:生存能力：S+   攻击强度：S   辅助能力：C+   杂耍能力：S"]],
+            "界蓝染惣右介":["male","shen",4,["bmby","lhp","jhsy","hgfs"],["zhu","des:生存能力：S+   攻击强度：S   辅助能力：C+   杂耍能力：S"]],
             "龙右":["male","qun",5,["玄武体","不死躯","感染源"],["zhu","des:生存能力：S   攻击强度：B+   辅助能力：A   杂耍能力：A"]],
             "王·布莱克":["male","qun",4,["双重暗影","夜魔之球","斗志复燃"],["des:生存能力：B+  攻击强度：B+，辅助能力：C+，杂耍能力：A+"]],
             "幸福蛋":["female","shu",8,["防御","生蛋","治疗芳香"],["des:生存能力：A+，攻击强度：C，辅助能力：S，杂耍能力：B"]],
@@ -12856,7 +13536,7 @@ lib.gl_custom.cards.push(function(player,list){
             "界琦玉":["male","qun",6,["rzyq","yc","音速"],["zhu","des:生存能力：S      攻击强度：S     辅助能力：C     杂耍能力：B+"]],
             "死亡主宰":["female","wu",3,["死镰","黄泉"],["des:生存能力：B，攻击强度：A+，辅助能力：C，杂耍能力：B+"]],
             "皇帝的利刃":["male","wu",6,["国度","坍缩恐惧","警惕","苏醒的意志"],["boss","forbidai","bossallowed","des:此武将为Boss武将，正常对局请勿选用。 生存能力：S    攻击强度：B     辅助能力：C+    杂耍能力：S "]],
-            "夕":["female","shen",4,["画卷","写形","指引","入画"],["des:生存能力：S+，攻击强度：A+，辅助能力：S+，杂耍能力：S"]],
+            "夕":["female","cl_sui",4,["画卷","写形","指引","入画"],["des:生存能力：S+，攻击强度：A+，辅助能力：S+，杂耍能力：S"]],
             "圣灵谱尼":["male","shen",2,["封印","圣灵魔闪光","光荣之梦"],["zhu","des:生存能力：S+    攻击强度：B     辅助能力：C     杂耍能力：C+"]],
             "米龙":["male","qun",4,["暴足","djj","刀乱雷","金色天际线"],["des:生存能力：B，攻击强度：S-，辅助能力：D+，杂耍能力：A-"]],
             "泥岩":["female","qun",5,["沃土予身","移壤的血脉","岩崩锤"],["zhu","des:生存能力：S，攻击强度：B，辅助能力：B，杂耍能力：B-"]],
@@ -12899,12 +13579,12 @@ lib.gl_custom.cards.push(function(player,list){
             "界龙右":["male","qun",5,["祸源","双体","孽生","九龙"],["zhu","des:生存能力：A+，攻击强度：A+，辅助能力：B+，杂耍能力：A+"]],
             "白起":["male","qun",4,["人屠","灭赵"],["des:生存能力：B，攻击强度：B+，辅助能力：C，杂耍能力：B"]],
             "SP哥莫拉":["female","qun",4,["蛮荒","狂暴","超波"],["des:生存能力：B+，攻击强度：B+，辅助能力：D，杂耍能力：A"]],
-            "令":["female","shen","3/4",["浊酒","弦惊","作吾"],["des:生存能力：A，攻击强度：A+，辅助能力：C，杂耍能力：S"]],
+            "令":["female","cl_sui","3/4",["浊酒","弦惊","作吾"],["des:生存能力：A，攻击强度：A+，辅助能力：C，杂耍能力：S"]],
             "弦惊":["none","shen",2,["冲锋","吐纳"],["forbidai"]],
             "怒惊":["none","shen",5,["天威","冲锋","仙境"],["forbidai"]],
             "加坦杰厄":["none","shen",25,["邪神","黑雾","影触","贯射"],["boss","forbidai","bossallowed","des:此武将为BOSS武将，正常对局请勿选用。生存能力：S+，攻击强度：S，辅助能力：A，杂耍能力：A"]],
             "佐加":["none","shen",6,["翱翔"],["forbidai"]],
-            "年":["female","shen",5,["五金","洪炉","铁御","魔盾"],["zhu","des:生存能力：S，攻击强度：C，辅助能力：S，杂耍能力：A"]],
+            "年":["female","cl_sui",5,["五金","洪炉","铁御","魔盾"],["zhu","des:生存能力：S，攻击强度：C，辅助能力：S，杂耍能力：A"]],
             "龙破坏之剑士":["male","qun",4,["破剑"],["des:生存能力：B，攻击强度：A，辅助能力：C，杂耍能力：B"]],
             "夜刀神十香":["female","qun",4,["宙震","鏖杀","十番","公主"],["zhu","des:生存能力：B+，攻击强度：A，辅助能力：B-，杂耍能力：B-"]],
             "夜刀神十香1":["female","qun",4,["宙震","鏖杀","十番","公主"],["zhu","des:生存能力：B+，攻击强度：A+，辅助能力：B+，杂耍能力：A","unseen"]],
@@ -12924,7 +13604,7 @@ lib.gl_custom.cards.push(function(player,list){
             "尤贝尔-被憎恶的骑士":["none","qun",5,["爱憎二","悲龙"],["forbidai","des:此武将为BOSS武将，正常对局请勿选用。生存能力：S，攻击强度：S，辅助能力：C，杂耍能力：B"]],
             "尤贝尔-极度悲伤的魔龙":["none","qun",6,["爱憎三"],["forbidai","des:此武将为BOSS武将，正常对局请勿选用。生存能力：S+，攻击强度：S+，辅助能力：C，杂耍能力：B"]],
             "阿勃梭鲁":["male","wei",3,["阿勃梭鲁招式1","阿勃梭鲁招式2","阿勃梭鲁特性"],["des:生存能力：C，攻击强度：S，辅助能力：B-，杂耍能力：A"]],
-            "重岳":["male","shen",4,["冲盈","沉气","尚武","我无"],["zhu","des:生存能力：S，攻击强度：A+，辅助能力：A，杂耍能力：S"]],
+            "重岳":["male","cl_sui",4,["冲盈","沉气","尚武","我无"],["zhu","des:生存能力：S，攻击强度：A+，辅助能力：A，杂耍能力：S"]],
             "SP金古桥":["female","qun",8,["刚体","离体","电离"],["des:生存能力：S，攻击强度：B，辅助能力：B，杂耍能力：B"]],
             "吉普莉尔":["female","shen",5,["戮神","天击","传说","天翼"],["des:生存能力：A+，攻击强度：S，辅助能力：D，杂耍能力：B"]],
             "璀璨圣剑·龙尊":["none","shen",12,["龙闪","圣吟","剑闪","璀璨"],["forbidai","des:此武将为BOSS武将，正常对局请勿选用。生存能力：S，攻击强度：S，辅助能力：S，杂耍能力：S"]],
@@ -12995,7 +13675,7 @@ lib.gl_custom.cards.push(function(player,list){
             "提丰":["female","qun",3,["射落灾异的风暴","锐如兽牙","重如泥沼","永恒狩猎"],["des:生存能力：B，攻击强度：S，辅助能力：C，杂耍能力：B"]],
             "半龙女仆·洗衣龙女":["female","qun",3,["莽撞"],["des:生存能力：C，攻击强度：D，辅助能力：D，杂耍能力：D"]],
             "界华法琳":["female","shu",3,["血浆","回收","急救"],["des:生存能力：B，攻击强度：B，辅助能力：S，杂耍能力：B"]],
-            "黍":["female","shen",4,["盈仓","长青","天时","枯荣"],["des:生存能力：A+，攻击强度：B，辅助能力：S，杂耍能力：A+"]],
+            "黍":["female","cl_sui",4,["盈仓","长青","天时","枯荣"],["des:生存能力：A+，攻击强度：B，辅助能力：S，杂耍能力：A+"]],
             "秽土斑":["male","wei",10,["秽土之躯","木界降临","轮回转生"],["des:生存能力：S+，攻击强度：D，辅助能力：D，杂耍能力：D-"]],
             "界宇智波·斑":["male","wei",5,["查克拉","须佐能乎一阶段","须佐能乎二阶段","地爆天星","豪火灭却"],["forbidai","des:生存能力：A+，攻击强度：B+，辅助能力：C，杂耍能力：B+"]],
             "谋孙悟空":["male","qun",3,["谋七十二变","谋火眼金睛","谋筋斗云","谋如意金箍棒"],["des:生存能力：A，攻击强度：A+，辅助能力：A，杂耍能力：S"]],
@@ -13053,7 +13733,7 @@ lib.gl_custom.cards.push(function(player,list){
             "天命人":["male","qun",4,["天命"],["zhu","des:生存能力：?，攻击强度：？，辅助能力：？，杂耍能力：S+"]],
             "SP阿尔宙斯":["none","shen",4,["神话辉光","究极神力","sp制裁光砾"],["zhu","des:生存能力：A-，攻击强度：A+，辅助能力：B-，杂耍能力：A+"]],
             "乌尔比安":["male","wei",10,["无守","必须维系的界限","必须开辟的道路","血脉哺养"],["zhu","des:生存能力：A+，攻击强度：A+，辅助能力：C，杂耍能力：D+"]],
-            "余":["male","shen",4,["闲云","做东","乾坤"],["des:生存能力：A，攻击强度：B，辅助能力：S，杂耍能力：B+"]],
+            "余":["male","cl_sui",4,["闲云","做东","乾坤"],["des:生存能力：A，攻击强度：B，辅助能力：S，杂耍能力：B+"]],
             "幽灵鲨":["female","wei",3,["血脉相连","肉斩骨断"],["des:生存能力：B+，攻击强度：B+，辅助能力：B，杂耍能力：B"]],
             "SP艾雷王":["female","qun",4,["蓄能涌动","电击尻尾","水之月兽"],["des:生存能力：A+，攻击强度：A+，辅助能力：B，杂耍能力：A+"]],
             "源·天将士":["none","shen",4,["斩落众神头颅的那片废墟"],["zhu","des:生存能力：？，攻击强度：？，辅助能力：？，杂耍能力：S+"]],
@@ -13070,7 +13750,6 @@ lib.gl_custom.cards.push(function(player,list){
             "魔化至高骑士":["male","qun",6,["魔化","挡反","焚世之意"],["forbidai","des:生存能力：A+，攻击强度：A+，辅助能力：C+，杂耍能力：C"]],
             "SP星熊":["female","wu",5,["业火","界般若"],["des:生存能力：A+，攻击强度：B+，辅助能力：A+，杂耍能力：B+"]],
             "cl_神赵云":["male","shen",1,["绝境","龙魂","夺剑"],["des:生存能力：B+，攻击强度：B+，辅助能力：A，杂耍能力：A"]],
-            "摆烂的猫":["female","qun",1,["无存","无我","神游"],["des:生存能力：A+，攻击强度：C+，辅助能力：B+，杂耍能力：A-"]],
             "星宫六喰":["female","qun",3,["宙震","封解","六番","星宫"],["des:生存能力：B+，攻击强度：C+，辅助能力：A，杂耍能力：A+"]],
             "星宫六喰1":["female","qun",3,["宙震","封解","六番","星宫"],["des:生存能力：B+，攻击强度：C+，辅助能力：A，杂耍能力：A+","unseen"]],
             "星宫六喰2":["female","qun",3,["宙震","封解","六番","星宫"],["des:生存能力：B+，攻击强度：C+，辅助能力：A，杂耍能力：A+","unseen"]],
@@ -13107,7 +13786,7 @@ lib.gl_custom.cards.push(function(player,list){
             "无限神·未来":["female","shen",3,["自我超频","终极程式","无限","绝对零解"],["des:生存能力：B+，攻击强度：S，辅助能力：A+，杂耍能力：A+","unseen"]],
             "诺雅":["female","shen",3,["星月幻影","昼夜湮神","止昼"],["des:生存能力：B，攻击强度：A，辅助能力：B+，杂耍能力：A"]],
             "日月神·诺雅":["female","shen",3,["星月幻影","昼夜湮神","止昼","众神归所"],["des:生存能力：B，攻击强度：A+，辅助能力：S+，杂耍能力：S","unseen"]],
-            "望":["male","shen",3,["铸子","连星","天下劫"],["des:生存能力：C+，攻击强度：B+，辅助能力：B，杂耍能力：S-"]],
+            "望":["male","cl_sui",3,["铸子","连星","天下劫"],["des:生存能力：C+，攻击强度：B+，辅助能力：B，杂耍能力：S-"]],
             "对神兵器·肯扎特":["none","qun",6,["破虚","破元","破能","破生","破轮","破圣"],["des:生存能力：A，攻击强度：C，辅助能力：C，杂耍能力：C"]],
             "新SP陈":["female","wu",4,["形意洞照","寒暑觉知","赤霄·绝影·驰","赤霄·天喟"],["des:生存能力：B+，攻击强度：A+，辅助能力：C，杂耍能力：B+"]],
             "孙胜男":["female","qun",3,["御武","援火"],["des:生存能力：B，攻击强度：B+，辅助能力：B+，杂耍能力：B"]],
@@ -13120,7 +13799,7 @@ lib.gl_custom.cards.push(function(player,list){
             "奎隆三":["male","qun",30,["菩萨辩","清火执","呼吸法·改","惩五戒"],["forbidai","des:生存能力：S+，攻击强度：S+，辅助能力：S+，杂耍能力：S+","unseen"]],
             "耶芙娜":["female","shu",4,["炼金术","红龙王","馈赠"],["des:生存能力：？，攻击强度：？，辅助能力：？，杂耍能力：S+"]],
             "SP崇宫澪":["female","shen",3,["cl_pwuxianzhizhi","cl_pwanxiangshengtang","cl_plunhuileyuan","cl_pwuzhitianshi"],["des:生存能力：S，攻击强度：A+，辅助能力：A+，杂耍能力：S"]],
-            "SP傀影":["male","wei",3,["堕梦","妄语","空剧场"],["des:生存能力：C+，攻击强度：B+，辅助能力：A+，杂耍能力：A+"]],
+            "SP傀影":["male","wei",3,["堕梦","妄语","空剧场"],["des:生存能力：C，攻击强度：B+，辅助能力：B+，杂耍能力：B+"]],
             "圣光宝剑":["none","shen",3,["SP圣吟","自缚"],["des:生存能力：C+，攻击强度：D-，辅助能力：A，杂耍能力：C+","unseen"]],
             "璀璨圣龙":["none","shen",4,["SP龙闪","剑闪","SP璀璨"],["des:生存能力：A，攻击强度：A，辅助能力：B+，杂耍能力：B+"]],
             "黄金圣盾·龙尊":["none","shen",22,["不破","圣盾","盾击","化盾"],["forbidai","des:此武将为BOSS武将，正常对局请勿选用。生存能力：S+，攻击强度：C+，辅助能力：S，杂耍能力：B-"]],
@@ -13146,7 +13825,7 @@ lib.gl_custom.cards.push(function(player,list){
             "佩丽卡":["female","qun",3,["协议·雷击","协议·闪链","协议·7041k"],["des:生存能力：C+，攻击强度：B，辅助能力：B+，杂耍能力：B"]],
             "庄方宜":["female","shu",4,["疾电法","惊霆诀","承天佑","万钧雷"],["des:生存能力：B，攻击强度：C，辅助能力：B+，杂耍能力：B-。<br>该武将可提升命座。<br><li>一命效果：该武将解锁。<br><li>二命效果：技能【疾电法】效果提升。<br><li>三命效果：技能【惊霆诀】效果提升。<br><li>四命效果：技能【承天佑】效果提升。<br><li>五命效果：技能【承天佑】效果再次提升。<br><li>六命效果：技能【万钧雷】效果提升。<br><li>当前命座："+`${lib.config.clsk_jswj.庄方宜_mingzuo||0}`,"ext:错乱时空/庄方宜.jpg"]],
             "天理合真·庄天师":["female","shen",4,["疾电法","惊霆诀","承天佑","万钧雷","一息万变"],["des:生存能力：A+，攻击强度：S，辅助能力：S，杂耍能力：S。<br>该武将可提升命座。<br><li>一命效果：该武将解锁。<br><li>二命效果：技能【疾电法】效果提升。<br><li>三命效果：技能【惊霆诀】效果提升。<br><li>四命效果：技能【承天佑】效果提升。<br><li>五命效果：技能【承天佑】效果再次提升。<br><li>六命效果：技能【万钧雷】效果提升。<br><li>当前命座："+`${lib.config.clsk_jswj.庄方宜_mingzuo||0}`,"ext:错乱时空/天理合真·庄天师.jpg","unseen"]],
-            "超神圣龙":["none","shen",4,["天殇","星灭"],["des:生存能力：B，攻击强度：A+，辅助能力：S，杂耍能力：B+。<br>该武将可提升命座。<br><li>一命效果：该武将解锁。<br><li>二命效果：技能【天殇】效果提升。<br><li>三命效果：技能【天殇】效果再次提升。<br><li>四命效果：该武将初始体力+1。<br><li>五命效果：技能【星灭】效果再次提升。<br><li>六命效果：技能【星灭】效果再次提升。<br><li>当前命座："+`${lib.config.clsk_jswj.超神圣龙_mingzuo||0}`,"ext:错乱时空/超神圣龙.jpg"]],
+            "超神圣龙":["none","shen",4,["天殇","星灭"],["des:生存能力：B，攻击强度：A+，辅助能力：S，杂耍能力：B+。<br>该武将可提升命座。<br><li>一命效果：该武将解锁。<br><li>二命效果：技能【天殇】效果提升。<br><li>三命效果：技能【天殇】效果再次提升。<br><li>四命效果：该武将初始体力+1。<br><li>五命效果：技能【星灭】效果提升。<br><li>六命效果：技能【星灭】效果再次提升。<br><li>当前命座："+`${lib.config.clsk_jswj.超神圣龙_mingzuo||0}`,"ext:错乱时空/超神圣龙.jpg"]],
             "超神浩劫·龙尊":["none","shen",15,["天陨","龙息"],["forbidai","des:此武将为BOSS武将，正常对局请勿选用。生存能力：S+，攻击强度：S+，辅助能力：S，杂耍能力：A+"]],       
             "超神圣堂":["none","shen",100,["超神圣堂"],["boss","forbidai","bossallowed","des:此武将为BOSS武将，正常对局请勿选用。"]],
             "雷德":["male","qun",4,["复仇之刃"],["des:生存能力：A-，攻击强度：S，辅助能力：B，杂耍能力：B+"]],
@@ -13177,12 +13856,12 @@ lib.gl_custom.cards.push(function(player,list){
             "卡拉":["female","qun",3,["激言","圣职","隐后","勒索","卡拉登场"],["des:生存能力：？，攻击强度：？，辅助能力：？，杂耍能力：S+"]],
             "洛世琦":["female","qun",3,["月影鞭风","如梦如幻","凛月之光"],["des:生存能力：B-，攻击强度：B+，辅助能力：B+，杂耍能力：B+"]],
             "SP提丰":["female","qun",3,["荒原追猎","风贯丛林","猎人的专注"],["des:生存能力：B+，攻击强度：S-，辅助能力：C，杂耍能力：B"]],
-            "疾光玛恩纳":["male","shu",4,["即息","疾光"],["des:生存能力：C+，攻击强度：S，辅助能力：D+，杂耍能力：B"]],
+            "疾光玛恩纳":["male","shu",4,["即息","疾光"],["des:生存能力：C+，攻击强度：S-，辅助能力：D+，杂耍能力：B"]],
             "提雷克":["male","devil",1,["窃魔","化魔","噬魔","吸魔"],["des:生存能力：C+，攻击强度：C，辅助能力：C，杂耍能力：S+"]],
             "小龙虾":["none","qun",1,["虾兵蟹将"],["des:生存能力：D-，攻击强度：D+，辅助能力：D-，杂耍能力：D-","unseen"]],
-            "兰德斯":["male","shen",4,["怒涛狂噬","溺落低语","地球降临"],["des:生存能力：B，攻击强度：C+，辅助能力：C+，杂耍能力：B+"]],
-            "吞天神·兰德斯":["male","shen",4,["怒涛狂噬","溺落低语","地球降临","尘世涤荡"],["des:生存能力：B+，攻击强度：S-，辅助能力：A，杂耍能力：A","unseen"]],
-            "莎布":["female","shen",4,["温润之雨","破梦之晓","森罗万象","月之透镜","力量解放"],["des:生存能力：S+，攻击强度：S+，辅助能力：S+，杂耍能力：S+"]],
+            "兰德斯":["male","shen",4,["怒涛狂噬","溺落低语","地球降临","滚出地球"],["des:生存能力：B，攻击强度：C+，辅助能力：C+，杂耍能力：B+"]],
+            "吞天神·兰德斯":["male","shen",4,["怒涛狂噬","溺落低语","地球降临","尘世涤荡","滚出地球"],["des:生存能力：B+，攻击强度：S-，辅助能力：A，杂耍能力：A","unseen"]],
+            //"莎布":["female","shen",4,["温润之雨","破梦之晓","森罗万象","月之透镜","力量解放"],["des:生存能力：S+，攻击强度：S+，辅助能力：S+，杂耍能力：S+","unseen"]],
             "莎布·尼古拉斯":["female","shen",4,["温润之雨","破梦之晓","森罗万象","月之透镜","力量解放","母神压迫"],["des:生存能力：S+，攻击强度：S+，辅助能力：S+，杂耍能力：S+","unseen"]],
             "被抹除者":["none","none",0,["因果切断"],["unseen"]],
             "unknown":["none","none",0,[],["unseen"]],
@@ -13198,14 +13877,14 @@ lib.gl_custom.cards.push(function(player,list){
             "冰封鹿":["male","qun",4,["五灵锁","寒鹿冰刺","水灵之力","五灵觉醒"],["des:生存能力：B-，攻击强度：B，辅助能力：B+，杂耍能力：B-","unseen"]],
             "石甲熊":["male","qun",5,["五灵锁","蛮熊震怒","土灵之力","五灵觉醒"],["des:生存能力：A+，攻击强度：A-，辅助能力：D+，杂耍能力：D+","unseen"]],
             "神木猿":["male","qun",3,["五灵锁","木藤缠绕","木灵之力","五灵觉醒"],["des:生存能力：C+，攻击强度：B，辅助能力：B+，杂耍能力：B","unseen"]],
-            "猪猪侠":["male","qun",4,["五灵锁","五灵觉醒"],["des:生存能力：？，攻击强度：？，辅助能力：？，杂耍能力：S+"]],
+            "猪猪侠":["male","qun",4,["五灵锁","五灵觉醒"],["zhu","des:生存能力：？，攻击强度：？，辅助能力：？，杂耍能力：S+"]],
             "五灵王":["male","shen",4,["五灵之力","上古神威","五灵觉醒"],["des:生存能力：S+，攻击强度：S+，辅助能力：B，杂耍能力：S-","unseen"]],
             "露西亚·逆冕":["female","shen",4,["时序编历","赤冕加身","残光戮时","诸光尽默之渊"],["des:生存能力：A-，攻击强度：A+，辅助能力：B+，杂耍能力：A"]],
             "红莲末炎":["female","shu",4,["红莲","誓约"],["des:生存能力：B，攻击强度：A，辅助能力：B+，杂耍能力：A+"]],
-            "界重岳":["male","shen",12,["暴武","醉生","溯律","描躯"],["des:生存能力：S+，攻击强度：S+，辅助能力：S+，杂耍能力：S+"]],
-            "身形":["none","shen",10,["不似"],["des:生存能力：S+，攻击强度：S+，辅助能力：S+，杂耍能力：S+","unseen"]],
-            "朔":["male","shen",50,["知醒","谋炎","龙愠","筑躯"],["des:生存能力：S+，攻击强度：S+，辅助能力：S+，杂耍能力：S+","unseen"]],
-            "qizhoujiezhi": ['male', 'shen', 20, [
+            "界重岳":["male","cl_sui",12,["暴武","醉生","溯律","描躯"],["des:生存能力：S+，攻击强度：S+，辅助能力：S+，杂耍能力：S+"]],
+            "身形":["none","cl_sui",10,["不似"],["des:生存能力：S+，攻击强度：S+，辅助能力：S+，杂耍能力：S+","unseen"]],
+            "朔":["male","cl_sui",50,["知醒","谋炎","龙愠","筑躯"],["des:生存能力：S+，攻击强度：S+，辅助能力：S+，杂耍能力：S+","unseen"]],
+            "qizhoujiezhi": ['female', 'shen', 10, [
                 // 七咒
                 'qizhou_bingge',
                 'qizhou_jianhen',
@@ -13227,8 +13906,24 @@ lib.gl_custom.cards.push(function(player,list){
             "新迷迭香1":["female","wei",3,["心绪力场","投射","阻断","思链","思维崩毁"],["des:生存能力：A+，攻击强度：B+，辅助能力：A+，杂耍能力：S","unseen"]],
             "新迷迭香2":["female","wei",3,["心绪力场","投射","阻断","思链","思维崩毁"],["des:生存能力：A+，攻击强度：B+，辅助能力：A+，杂耍能力：S","unseen"]],
             "新迷迭香3":["female","wei",3,["心绪力场","投射","阻断","思链","思维崩毁"],["des:生存能力：A+，攻击强度：B+，辅助能力：A+，杂耍能力：S","unseen"]],
+            "瓦伦泰":["male","qun",3,["D4C","平行世界"],["des:生存能力：A+，攻击强度：C，辅助能力：B，杂耍能力：C+"]],
+            "易":["male","cl_sui",4,["晦明","相合","离聚","化易"],["des:生存能力：A，攻击强度：B+，辅助能力：A，杂耍能力：S"]],
+            "无前吕布":["male","shen",6,["夺炁","无前无双","无前无谋","骁武","无前神愤"],["des:生存能力：A，攻击强度：S，辅助能力：B+，杂耍能力：A+"]],
+            "无前吕布1":["male","shen",6,["夺炁","无前无双","无前无谋","骁武","无前神愤"],["des:生存能力：A，攻击强度：S，辅助能力：B+，杂耍能力：A+","unseen"]],
+            "颉":["female","cl_sui",3,["书刀","见闻","撰史"],["des:生存能力：C，攻击强度：A-，辅助能力：A，杂耍能力：S+"]],
+            "颉1":["female","cl_sui",3,["书刀","见闻","撰史"],["des:生存能力：C，攻击强度：A-，辅助能力：A，杂耍能力：S+","unseen"]],
+            "颉2":["female","cl_sui",3,["书刀","见闻","撰史"],["des:生存能力：C，攻击强度：A-，辅助能力：A，杂耍能力：S+","unseen"]],
+            "颉3":["female","cl_sui",3,["书刀","见闻","撰史"],["des:生存能力：C，攻击强度：A-，辅助能力：A，杂耍能力：S+","unseen"]],
+            "新蓝染惣右介":["male","shen",4,["新雷吼炮","新镜花水月","新黑棺封杀","新崩玉融合"],["des:生存能力：A，攻击强度：A，辅助能力：B，杂耍能力：A+"]],
+            "pucci_enrico":["male","qun",4,["pucci_miyu", "pucci_canaveral", "pucci_baishe_qudie", "pucci_baishe_quyi"],["des:生存能力：A，攻击强度：B-，辅助能力：B+，杂耍能力：C+"]],
+            "pucci_enrico_crescent":["male","qun",4,["pucci_miyu", "pucci_canaveral","pucci_crescent_gravity", "pucci_crescent_biaoji", "pucci_crescent_lache"],["des:生存能力：A-，攻击强度：C，辅助能力：C+，杂耍能力：B-","unseen"]],
+            "pucci_enrico_heaven":["male","qun",4,["pucci_miyu", "pucci_canaveral", "pucci_heaven_time"],["des:生存能力：A-，攻击强度：B+，辅助能力：B+，杂耍能力：B+","unseen"]],
+            "谋岁望":["male","cl_sui",3,["棋劫","对弈","失气"],["des:生存能力：S，攻击强度：A，辅助能力：A，杂耍能力：A+"]],
+            "谋岁望1":["male","cl_sui",3,["棋劫","对弈","失气"],["des:生存能力：S，攻击强度：A，辅助能力：A，杂耍能力：A+","unseen"]],
+            "SP塔露拉":["female","wu",4,["我即火焰","阂断骤雪","日冕重烈"],["zhu","des:生存能力：S，攻击强度：S，辅助能力：A+，杂耍能力：A+"]],
+            "祀":["female","cl_sui",3,["乘兴起笔","河山共影"],["des:生存能力：C，攻击强度：C+，辅助能力：S，杂耍能力：A+"]],
             //"图鉴注意事项":["none","none",0,[],["des:<font color=#f00>孩子们，注意了，在图鉴里使用切换皮肤后，游戏内武将的原皮会消失，需要在图鉴里切换会原皮才能复原，作者和豆包奋斗几个小时没能修好bug，已经认怂了，就这样吧。</font>","unseen","ext:错乱时空/源·天将士.jpg"]],
-           //"测试":["none","qun",4,["qizhou_qiaoshou"],["测试"]],
+           //"测试":["none","qun",4,["D4C","平行世界"],["测试"]],
         },
     characterTitle:{
         "奈克洛兹玛":"<span class=\"bluetext\" style=\"color:#FFFF33\">光辉之神</span>",
@@ -13319,7 +14014,12 @@ lib.gl_custom.cards.push(function(player,list){
             "莎布·尼古拉斯":"<span class=\"bluetext\" style=\"color:#00FF66\">大母神</span>",
             "露西亚·逆冕":"<span class='tree-crown-title'>王冠源树·生命树</span>",
             "qizhoujiezhi":"<span class=\"bluetext\" style=\"color:#9900CC\">被诅咒的半神</span>",
+            "新迷迭香":"<span class=\"bluetext\" style=\"color:#3ffff2\">虚实之握</span>",
+            "新迷迭香1":"<span class=\"bluetext\" style=\"color:#3ffff2\">虚实之握</span>",
+            "新迷迭香2":"<span class=\"bluetext\" style=\"color:#3ffff2\">虚实之握</span>",
             "新迷迭香3":"<span class=\"bluetext\" style=\"color:#3ffff2\">新生之羽</span>",
+            "无前吕布":"<span class=\"bluetext\" style=\"color:#A80000\">“修罗炼狱”</span>",
+            "无前吕布1":"<span class=\"bluetext\" style=\"color:#A80000\">“修罗炼狱”</span>",
     },
     characterSort:{
 			"错乱时空":{
@@ -13328,17 +14028,17 @@ lib.gl_custom.cards.push(function(player,list){
 				"baizhanbaisheng":["赫拉格","黑","能天使","星熊","斯卡蒂","百慕拉","蓝染惣右介","怪盗基德","神张角","格拉尼","王·雷伊","史尔特尔","阿尔宙斯","陈","琦玉","柒","王·卡修斯","小智","界喜羊羊","龙右","幸福蛋","米龙","李狗蛋","冰伊布","阿勃梭鲁","星尘龙","狙射树枭","机械热核龙","桑杰","魔神修尔","龙炎","阿瑞斯","谜拟Q","薇薇安娜","秽土斑","SP送葬人","神马超","孙胜男"],
 				"bosszhan":["毁灭姿态","爱国者-行军姿态","暗影大帝","雷霆圣堂","煌炎之剑","无序","帝国星人","皇帝的利刃","圣主","索托斯","大鱼人","塔维尔","亚弗戈蒙","御龙魔猿","塔露拉","不死的黑蛇","加坦杰厄","佐加","血舌","神之血","夜魔","尤贝尔","尤贝尔-被憎恶的骑士","尤贝尔-极度悲伤的魔龙","璀璨圣剑·龙尊","圣光飞龙","龙尊护卫","盘古","蒸汽骑士","无垠回荡克雷松","邪祟影","影龙","炎火兽","宝箱怪","反伤宝箱怪","守望之龙","影骨术士","克苏鲁教徒","死亡之翼","冰影恶魔","虚幻机甲","游击队传令兵","死亡战龙","深寒冰魔","邪灵守卫","烈血幕府将军","狼啸战士","血引源","魔化骑士","魔化至高骑士","奎隆一","盛怒","妒","魂灵圣杯","尼卢火","托生莲座","黄金圣盾·龙尊"],
 				"bushengchuansuo":["沙奈朵","光头强","霸王项羽","天宝","黑虎阿福","库库鲁","圣灵谱尼","拓拉","奈克洛兹玛","山中队员"],
-				"banweimaifang":["界史尔特尔","界蓝染惣右介","界夜莺","凯尔希","界琦玉","夕","界怪盗基德","SP临光","界孙悟空","界柒","霜星","界陈","界闪灵","界傀影","班基拉斯","龙破坏之剑士","界龙破坏之剑士","重岳","吉普莉尔","成龙","界帝牙卢卡","界阿尔宙斯","SP金古桥","谋孙悟空","令","达克莱伊","kuailong","溺尸","迷迭香","尼克","死神棺","曼达拉","白岩射手","坚盾剑怪刀剑","界帕路奇犽","浊心斯卡蒂","小泉红子","神张飞","神龙右","露西亚·深红囚影","灵吉菩萨","泥岩","天命人","老爹","SP艾雷王","SP阿尔宙斯","莎布","界重岳"],
+				"banweimaifang":["界史尔特尔","界蓝染惣右介","界夜莺","凯尔希","界琦玉","夕","界怪盗基德","SP临光","界孙悟空","界柒","霜星","界陈","界闪灵","界傀影","班基拉斯","龙破坏之剑士","界龙破坏之剑士","重岳","吉普莉尔","成龙","界帝牙卢卡","界阿尔宙斯","SP金古桥","谋孙悟空","令","达克莱伊","kuailong","溺尸","迷迭香","尼克","死神棺","曼达拉","白岩射手","坚盾剑怪刀剑","界帕路奇犽","浊心斯卡蒂","小泉红子","神张飞","神龙右","露西亚·深红囚影","灵吉菩萨","泥岩","天命人","老爹","SP艾雷王","SP阿尔宙斯","界重岳","SP塔露拉"],
 		        "wanwuguiyizhe":["SP索托斯","SP亚弗戈蒙"],
 		        "dianfengduijue":["神圣灵谱尼","神阿尔宙斯"],
-				"qiangliwujiang":["SP德克萨斯","界龙右","SP哥莫拉","年","苍响-百战勇者","龙骑士黑魔术少女","界江户川柯南","界黑岩射手","拉弥亚","21号·XXI","巴图","SP尼克","传承艾瑞珂","传承塔娜","提丰","界华法琳","黍","左乐","玛恩纳","瑕光","仙人·漩涡鸣人","霞露零","SP圣灵谱尼","月亮伊布","捷克罗姆","莱希拉姆","火神蛾","杨戬","Herobrine","破坏龙-甘多拉","SP姆西斯哈","特莉波卡","雷吉奇卡斯","阿米娅","乌尔比安","余","源·天将士","蕾缪安","SP惊蛰","SP星熊","雷鸣","七实·芒星之迹","无敌","伏妖","法纳斯","女帝","昆仑","无限未来","诺雅","望","对神兵器·肯扎特","新SP陈","耶芙娜","SP傀影","刻俄柏","SP推进之王","界米龙","凋灵","塑心","潘多拉","SP史尔特尔","佩丽卡","庄方宜","雷德","骑拉帝纳-别种形态","究","小叶子","卡拉","洛世琦","SP提丰","疾光玛恩纳","兰德斯","传承赵云","觉醒骑士","猪猪侠","露西亚·逆冕","红莲末炎","qizhoujiezhi","新迷迭香"],
+				"qiangliwujiang":["SP德克萨斯","界龙右","SP哥莫拉","年","苍响-百战勇者","龙骑士黑魔术少女","界江户川柯南","界黑岩射手","拉弥亚","21号·XXI","巴图","SP尼克","传承艾瑞珂","传承塔娜","提丰","界华法琳","黍","左乐","玛恩纳","瑕光","仙人·漩涡鸣人","霞露零","SP圣灵谱尼","月亮伊布","捷克罗姆","莱希拉姆","火神蛾","杨戬","Herobrine","破坏龙-甘多拉","SP姆西斯哈","特莉波卡","雷吉奇卡斯","阿米娅","乌尔比安","余","源·天将士","蕾缪安","SP惊蛰","SP星熊","雷鸣","七实·芒星之迹","无敌","伏妖","法纳斯","女帝","昆仑","无限未来","诺雅","望","对神兵器·肯扎特","新SP陈","耶芙娜","SP傀影","刻俄柏","SP推进之王","界米龙","凋灵","塑心","潘多拉","SP史尔特尔","佩丽卡","庄方宜","雷德","骑拉帝纳-别种形态","究","小叶子","卡拉","洛世琦","SP提丰","疾光玛恩纳","兰德斯","传承赵云","觉醒骑士","猪猪侠","露西亚·逆冕","红莲末炎","qizhoujiezhi","新迷迭香","易","瓦伦泰","无前吕布","颉","新蓝染惣右介","pucci_enrico","谋岁望","祀"],
 				"shoushayigou":["cl_神钟会","cl_关银屏","cl_吕玲绮","SP神荀彧","cl_神赵云","cl_袁绍","cl_黄盖","cl_孙策"],
 				"longzunxilie":["璀璨圣龙","黄金圣龙","超神圣龙"],
 				"qizongzui":["罪鸽子"],
 				"moxingsishuai":["界龙斯","龙斯","吉里","菲尔","萨米"],
 				"yuezhanxilie":["夜刀神十香","氷芽川四糸乃","时崎狂三","五河琴里","夕弦&耶俱矢","诱宵美九","镜野七罪","鸢一折纸","反转·鸢一折纸","星宫六喰","反转·夜刀神十香","反转·氷芽川四糸乃","本条二亚","崇宫澪","反转·本条二亚","SP崇宫澪"],
 				"小马宝莉":["紫悦","珍奇","苹果嘉儿","碧琪","柔柔","云宝","提雷克"],
-				"zuozhelaopo":["缪尔赛思","Mrs.宁","摆烂的猫","陈千语"],
+				"zuozhelaopo":["缪尔赛思","Mrs.宁","陈千语"],
 				"蚀心入魔·Man":["魔科比","慢直升机","慢佐巴杨","慢莱特兄弟"],
 				"蚀心入魔·嗔":["魔赵云","嗔韩氏五虎","嗔高览","嗔八十三万"],
 				"蚀心入魔·疑":["魔沙福林","疑奥特之王","疑麦克斯","疑百特星人","疑巴顿"],
@@ -22195,7 +22895,7 @@ return -Infinity;
         next.autochoose=lib.filter.autoRespondShan;
         "step 1"
         if(result.bool==false){
-            target.addSkill('制裁');
+            target.cl_zhicai(3,player);
             target.damage()._triggered=null;
         }
     },
@@ -27013,19 +27713,8 @@ return -Infinity;
     },
                 forced:true,
                 content:function (){
-        if(trigger.player.storage.寒冷>0){
-            trigger.player.storage.寒冷=0;
-            trigger.player.syncStorage('寒冷');  
-           trigger.player.removeSkill('寒冷');
-            trigger.player.addSkill('冻结');
-            trigger.player.storage.冻结=3+player.storage.冬痕;
-            trigger.player.syncStorage('冻结');
-        }else{
-          trigger.player.addSkill('寒冷');
-            trigger.player.storage.寒冷=3+player.storage.冬痕;
-            trigger.player.syncStorage('寒冷');  
-        }        
-    },
+                trigger.player.cl_hanleng(3+player.storage.冬痕,player);
+               },
                 subSkill:{
                     fj:{
                         trigger:{
@@ -27037,19 +27726,8 @@ return -Infinity;
     },
                         forced:true,
                         content:function (){
-        if(trigger.source.storage.寒冷>0){
-            trigger.source.storage.寒冷=0;
-            trigger.source.syncStorage('寒冷');  
-           trigger.source.removeSkill('寒冷');
-            trigger.source.addSkill('冻结');
-            trigger.source.storage.冻结=3+player.storage.冬痕;
-            trigger.source.syncStorage('冻结');
-        }else{
-          trigger.source.addSkill('寒冷');
-            trigger.source.storage.寒冷=3+player.storage.冬痕;
-            trigger.source.syncStorage('寒冷');  
-        }        
-    },
+                           trigger.source.cl_hanleng(3+player.storage.冬痕,player);
+                        },
                         sub:true,
                     },
                 },
@@ -27189,7 +27867,7 @@ return -Infinity;
             },
             "无敌":{
                 trigger:{
-                    player:"damageBefore",
+                    player:["damageBefore","loseHpBefore"]
                 },
                 charlotte: true,
                 forced:true,
@@ -27580,14 +28258,14 @@ return -Infinity;
                 forced:true,
                 content:function (){
         trigger.nature='fire';
-        trigger.player.addSkill('燃烧');
+        trigger.player.cl_ranshao(player);
     },
             },
             "燃烧":{
                 group:["燃烧_damage"],
                 intro:{
                     name:"燃烧",
-                    content:"你造成的伤害减半且持续流失体力",
+                    content:"你造成的无属性伤害减半且持续流失体力",
                 },
                 init:function (player){
          player.markSkill('燃烧');
@@ -27614,7 +28292,7 @@ return -Infinity;
                         },
                         nobracket:true,
                         filter:function (event,player){
-        return player.storage.燃烧>0;
+        return player.storage.燃烧>0&&event.nature==undefined;
     },
                         forced:true,
                         content:function (){
@@ -27643,7 +28321,7 @@ return -Infinity;
  },
                 content:function (){
  
-        target.addSkill('燃烧');
+        target.cl_ranshao(player);
  },
                 ai:{
                     order:10,
@@ -27760,7 +28438,14 @@ return -Infinity;
                     player.unmarkSkill('不息恶火');
                     player.removeSkill('无敌');
                     player.removeSkill('缴械');
-                    if(player.storage.不息恶火_count==0)player.die();
+                    if(player.storage.不息恶火_count==0){
+                     if(player.name=="不死的黑蛇"&&game.boss==player&&lib.config.clsk_jswj.SP塔露拉!=true){
+                          lib.config.clsk_jswj.SP塔露拉=true;
+                          game.saveConfig('clsk_jswj',lib.config.clsk_jswj);
+                          game.alert("挑战成功，成功解锁武将【SP塔露拉】，重启后生效");
+                     }
+                      player.die();
+                   }
                 };
                 var next=player.getNext();
                 var pr=player.getPrevious();
@@ -30116,20 +30801,7 @@ player.removeSkill('班基拉斯特性');
                 player.storage.冰晶+=1;
                 if(player.storage.冰晶>8)player.storage.冰晶=8;
                 player.syncStorage('冰晶');
-                if(event.targets[i].storage.寒冷>0){
-                    event.targets[i].storage.寒冷=0;
-                    event.targets[i].syncStorage('寒冷');
-                    event.targets[i].removeSkill('寒冷');
-                    event.targets[i].addSkill('冻结');
-                    event.targets[i].storage.冻结=2;
-                    event.targets[i].syncStorage('冻结');
-                }
-                if(!event.targets[i].hasSkill('寒冷')){
-                    event.targets[i].addSkill('寒冷');
-                    event.targets[i].storage.寒冷=2;
-                    event.targets[i].syncStorage('寒冷');
-                }
-            
+                event.targets[i].cl_hanleng(2,player);
         }
     },
             },
@@ -30246,18 +30918,7 @@ player.removeSkill('冰伊布招式1');
                player.storage.冰晶=0;
                player.syncStorage('冰晶');
                trigger.player.damage(b,'ice');
-               if(trigger.player.storage.寒冷>0){
-                   trigger.player.storage.寒冷=0;
-                   trigger.player.syncStorage('寒冷');
-                   trigger.player.removeSkill('寒冷');
-                   trigger.player.addSkill('冻结');
-                   trigger.player.storage.冻结=4;
-                   trigger.player.syncStorage('冻结');
-               }else{
-                   trigger.player.addSkill('寒冷');
-                   trigger.player.storage.寒冷=4;
-                   trigger.player.syncStorage('寒冷');
-               }
+               trigger.player.cl_hanleng(4,player);
            },
                         sub:true,
                     },
@@ -30315,19 +30976,8 @@ player.removeSkill('冰伊布招式2');
     },
                 forced:true,
                 content:function (){
-    if(trigger.source.storage.寒冷>0){
-        trigger.source.storage.寒冷=0;
-        trigger.source.syncStorage('寒冷');
-        trigger.source.removeSkill('寒冷');
-        trigger.source.addSkill('冻结');
-        trigger.source.storage.冻结=2;
-        trigger.source.syncStorage('冻结');
-}else{
-    trigger.source.addSkill('寒冷');
-    trigger.source.storage.寒冷=2;
-    trigger.source.syncStorage('寒冷');
-}
-    },
+                trigger.source.cl_hanleng(2,player);
+                },
             },
             "冰伊布特性":{
                 trigger:{
@@ -30461,9 +31111,7 @@ player.removeSkill('冰伊布特性');
     player.draw();
                 trigger.cancel();
     game.log(player,'制止了',trigger.player,'使用【',trigger.name,'】并摸一张牌');
-        trigger.player.addSkill('制裁');
-        trigger.player.storage.制裁=1;
-        trigger.player.syncStorage('制裁');
+        trigger.player.cl_zhicai(player);
     },
                         sub:true,
                     },
@@ -31530,9 +32178,7 @@ function setImage(element,url){
         if(event.players2.length){
             var current=event.players2.shift();
             player.line(current);
-            current.addSkill('制裁');
-            current.storage.制裁=1;
-            current.syncStorage('制裁');
+            current.cl_zhicai(player);
             event.redo();
         }
     },
@@ -31749,9 +32395,7 @@ function setImage(element,url){
         return player.hujia>0;
     },
                 content:function (){
-         trigger.source.addSkill('制裁');
-         trigger.source.storage.制裁=Math.ceil(player.hujia);
-         trigger.source.syncStorage('制裁');
+               trigger.source.cl_zhicai(Math.ceil(player.hujia),player);
     },
             },
             chitiezhijian:{
@@ -31790,10 +32434,8 @@ function setImage(element,url){
              (player.storage.破剑&&game.players[i].group==player.storage.破剑)){
                var a=game.players[i];
                 if(a!=player){
-                   a.addSkill('制裁');
-                   a.storage.制裁=1;
-                   a.syncStorage('制裁');
-                   a.addTempSkill('缴械','phaseEnd');
+                   a.cl_zhicai(player);
+                   a.cl_jiaoxie(player,'phaseEnd');
                 }
             }
         }
@@ -31832,10 +32474,8 @@ function setImage(element,url){
              (player.storage.破剑&&game.players[i].group==player.storage.破剑)){
                var a=game.players[i];
                 if(a!=player){
-                   a.addSkill('制裁');
-                   a.storage.制裁=1;
-                   a.syncStorage('制裁');
-                   a.addTempSkill('缴械','phaseEnd');
+                   a.cl_zhicai(player);
+                   a.cl_jiaoxie(player,'phaseEnd');
                 }
             }
         }
@@ -32125,18 +32765,7 @@ function setImage(element,url){
                 content:function (){
         for(var i=0;i<game.players.length;i++){
            if(game.players[i]!=player){
-             if(game.players[i].storage.寒冷>0){
-              game.players[i].storage.寒冷=0;
-              game.players[i].syncStorage('寒冷');
-              game.players[i].removeSkill('寒冷');
-              game.players[i].addSkill('冻结');
-              game.players[i].storage.冻结=1;
-              game.players[i].syncStorage('冻结');
-               }else{
-              game.players[i].addSkill('寒冷');
-              game.players[i].storage.寒冷=1;
-              game.players[i].syncStorage('寒冷');
-             }
+             game.players[i].cl_hanleng(player);
            }
         }
     },
@@ -32166,18 +32795,7 @@ function setImage(element,url){
             },
                         content:function(){
                 player.draw();
-                if(trigger.source.storage.寒冷>0){
-        trigger.source.storage.寒冷=0;
-        trigger.source.syncStorage('寒冷');
-        trigger.source.removeSkill('寒冷');
-        trigger.source.addSkill('冻结');
-        trigger.source.storage.冻结=2;
-        trigger.source.syncStorage('冻结');
-}else{
-    trigger.source.addSkill('寒冷');
-    trigger.source.storage.寒冷=2;
-    trigger.source.syncStorage('寒冷');
-}
+                trigger.source.cl_hanleng(2,player);
             },
                         sub:true,
                     },
@@ -32592,10 +33210,8 @@ function setImage(element,url){
              (player.storage.jiepojian&&game.players[i].group==player.storage.jiepojian)){
                var a=game.players[i];
                 if(a!=player){
-                   a.addSkill('制裁');
-                   a.storage.制裁=1;
-                   a.syncStorage('制裁');
-                   a.addTempSkill('缴械','phaseEnd');
+                   a.cl_zhicai(player);
+                   a.cl_jiaoxie(player,'phaseEnd');
                 }
             }
         }
@@ -32656,10 +33272,8 @@ function setImage(element,url){
              (player.storage.jiepojian&&game.players[i].group==player.storage.jiepojian)){
                var a=game.players[i];
                 if(a!=player){
-                   a.addSkill('制裁');
-                   a.storage.制裁=1;
-                   a.syncStorage('制裁');
-                   a.addTempSkill('缴械','phaseEnd');
+                   a.cl_zhicai(player);
+                   a.cl_jiaoxie(player,'phaseEnd');
                 }
             }
         }
@@ -32808,9 +33422,7 @@ function setImage(element,url){
     },
                 content:function (){
         player.recover(trigger.num);
-        trigger.player.addSkill('流血');
-        trigger.player.storage.流血=3;       
-        trigger.player.syncStorage('流血');
+        trigger.player.cl_liuxue(3,player);
     },
             },
             "流血":{
@@ -34406,7 +35018,7 @@ player.removeSkill('阿勃梭鲁招式1');
                 unique:true,
                 nobracket:true,
                 filter:function (event,player){
-        return event.card.name=='sha'&&player.storage.jslr>0;
+        return event.card?.name=='sha'&&player.storage.jslr>0;
     },
                 content:function (){
         trigger.num+=1;
@@ -34824,9 +35436,7 @@ player.removeSkill('阿勃梭鲁特性');
                 forced:true,
                 content:function (){       
          for(var i=0;i<trigger.targets.length;i++){
-          trigger.targets[i].addSkill('制裁');
-          trigger.targets[i].storage.制裁=3;
-          trigger.targets[i].syncStorage('制裁');
+          trigger.targets[i].cl_zhicai(3,player);
           }       
     },
                 subSkill:{
@@ -36276,9 +36886,7 @@ player.removeSkill('阿勃梭鲁特性');
                 return event.getParent(3).name=='缝影';
             },
                         content:function(){
-               trigger.player.addSkill('束缚');
-               trigger.player.storage.束缚=6;
-               trigger.player.syncStorage('束缚');
+               trigger.player.cl_shufu(6,player);
             },
                         sub:true,
                     },
@@ -38664,9 +39272,7 @@ function setImage(element,url){
                 },
                 forced:true,
                 content:function (){
-        trigger.player.addSkill("回复封锁");
-        trigger.player.storage.回复封锁=5;
-        trigger.player.syncStorage("回复封锁");
+        trigger.player.cl_banrecover(5,player);
     },
             },
             "暴暗":{
@@ -38739,9 +39345,7 @@ function setImage(element,url){
         if(trigger.player==player){
             player.draw(2);
           if(trigger.source){
-          trigger.source.addSkill('制裁');
-          trigger.source.storage.制裁=2;
-          trigger.source.syncStorage('制裁');
+            trigger.source.cl_zhicai(2,player);
           }
         }
     },
@@ -39343,9 +39947,7 @@ player.removeSkill('谜拟Q招式一');
                 return event.getParent(4).name=="qq影袭";
             },
                         content:function (){
-                trigger.player.addSkill("回复封锁");
-                trigger.player.storage.回复封锁=2;
-                trigger.player.syncStorage("回复封锁");
+                trigger.player.cl_banrecover(2,player);
                 player.storage.qq影袭=trigger.player;
                 player.addTempSkill('qq影袭_distance',{player:'phaseAfter'});
             },
@@ -40156,7 +40758,7 @@ return -Infinity;
          target.gain(card,player);
          player.$give(card,target);
          player.addTempSkill("无敌",{player:"phaseBefore"});
-         player.addTempSkill("缴械",{player:"phaseBefore"});
+         player.cl_jiaoxie(player,{player:"phaseBefore"});
          player.gainMaxHp();
          player.recover(player.maxHp-player.hp+100);
          "step 1"
@@ -40175,7 +40777,7 @@ return -Infinity;
          result.targets[0].gain(card,event.mb);
          event.mb.$give(card,result.targets[0]);
          event.mb.addTempSkill("无敌",{player:"phaseBefore"});
-         event.mb.addTempSkill("缴械",{player:"phaseBefore"});
+         event.mb.cl_jiaoxie(player,{player:"phaseBefore"});
          event.mb.gainMaxHp();
          event.mb.recover(player.maxHp-player.hp+100);
         }else{
@@ -41751,9 +42353,7 @@ return -2;
                 forced:true,
                 content:function (){
                     if(trigger.name=='damage'){
-                        trigger.player.addSkill('流血');
-        trigger.player.storage.流血=2;       
-        trigger.player.syncStorage('流血');
+                        trigger.player.cl_liuxue(2,player);
                     }
                     if(trigger.name=='phaseDraw'){
                         trigger.num-=1;
@@ -42151,9 +42751,7 @@ return -2;
                         forced:true,
                         content:function (){
          for(var i=0;i<trigger.targets.length;i++){
-          trigger.targets[i].addSkill('制裁');
-          trigger.targets[i].storage.制裁=3;
-          trigger.targets[i].syncStorage('制裁');
+          trigger.targets[i].cl_zhicai(3,player);
           } 
           trigger.baseDamage++;
     },
@@ -42766,6 +43364,7 @@ return -Infinity;
                             player:"damageBegin",
                         },
                         filter:function (event,player){
+                        if(!event.source)return;
             return player.hujia>0&&event.source!=player;
                 },
                         forced:true,
@@ -42972,9 +43571,7 @@ return event.player.countCards('h')>=4||event.player.hp>=4;
         });
         'step 1'
         if(result.control=='本回合目标非锁定技失效'){
-            trigger.player.addSkill('制裁');
-          trigger.player.storage.制裁=1;
-          trigger.player.syncStorage('制裁');
+        trigger.player.cl_zhicai(player);
         }
         if(result.control=='此伤害+1且目标弃置装备区所有牌'){
             trigger.num+=1;
@@ -43712,12 +44309,12 @@ return event.player.countCards('h')>=4||event.player.hp>=4;
                  var num=0;
                  for(var i=0;i<game.players.length;i++){
                      var pl=game.players[i];
-                     if(pl.name=='年'||pl.name=='夕'||pl.name=='令'||pl.name=='重岳'||pl.name=='黍'||pl.name=='余'||pl.name=='望')num+=1;
+                     if(pl.group=='cl_sui')num+=1;
                  }
                  if(num>=4){
                      for(var j=0;j<game.players.length;j++){
                      var pl=game.players[j];
-                     if(pl.name=='年'||pl.name=='夕'||pl.name=='令'||pl.name=='重岳'||pl.name=='黍'||pl.name=='余'||pl.name=='望')pl.addSkill('天时_sha');
+                     if(pl.group=='cl_sui')pl.addSkill('天时_sha');
                  }
                  }
                 },
@@ -43760,9 +44357,7 @@ return event.player.countCards('h')>=4||event.player.hp>=4;
             player.draw(a);
             for(var j=0;j<game.players.length;j++){
                 if(!game.players[j].storage.耕地&&game.players[j]!=player){
-                game.players[j].addSkill('制裁');
-          game.players[j].storage.制裁=a;
-          game.players[j].syncStorage('制裁');
+                game.players[j].cl_zhicai(a,player);
                 }
             }
                 },
@@ -44914,7 +45509,7 @@ return event.player.countCards('h')>=4||event.player.hp>=4;
         return event.source&&_status.currentPhase!=player;
     },
     content:function (){
-        trigger.source.addSkill("制裁");
+        trigger.source.cl_zhicai(3);
         trigger.source.damage('nosource')._triggered=null;
         
     },
@@ -45006,9 +45601,7 @@ return event.player.countCards('h')>=4||event.player.hp>=4;
                     if(a>=3){
                     for(var i of game.players){
                     if(i.identity=='friend'){
-                   i.addSkill('制裁');
-                   i.storage.制裁=1;
-                   i.syncStorage('制裁');
+                     i.cl_zhicai(player);
                     }      
                             }    
                     }
@@ -45202,19 +45795,8 @@ return event.player.countCards('h')>=4||event.player.hp>=4;
  },
                 content:function (){
      target.damage(1,'ice');
-     if(target.storage.寒冷>0){
-        target.storage.寒冷=0;
-        target.syncStorage('寒冷');
-        target.removeSkill('寒冷');
-        target.addSkill('冻结');
-        target.storage.冻结=2;
-        target.syncStorage('冻结');
-}else{
-    target.addSkill('寒冷');
-    target.storage.寒冷=2;
-    target.syncStorage('寒冷');
-}
- },
+     target.cl_hanleng(2,player);
+    },
                 ai:{
                     order:2,
                     result:{
@@ -45331,9 +45913,7 @@ return event.player.countCards('h')>=4||event.player.hp>=4;
                     trigger.player.damage('fire','nosource');
                     var a=trigger.player.getCards('he');
                     trigger.player.discard(a.randomGet());
-                   trigger.player.addSkill('制裁');
-                   trigger.player.storage.制裁=1;
-                   trigger.player.syncStorage('制裁');
+                   trigger.player.cl_zhicai(player);
                 },
             },
             "决战":{
@@ -46012,7 +46592,7 @@ return event.player.countCards('h')>=4||event.player.hp>=4;
     enable:"phaseUse",
     content(){
         'step 0'
-        var list=["年","夕","令","重岳","黍","余","望","SP索托斯","缪尔赛思","左乐"];
+        var list=["年","夕","令","重岳","黍","余","望","易","颉","SP索托斯","缪尔赛思","左乐"];
         if(!list.length)event.finish();
         else{
             player.chooseButton([
@@ -47748,9 +48328,7 @@ return event.player.countCards('h')>=4||event.player.hp>=4;
     content:function(){
                   for(var i of trigger.targets){
                    if(i!=player){
-                     i.addSkill('制裁');
-                   i.storage.制裁=1;
-                   i.syncStorage('制裁');  
+                   i.cl_zhicai(player);
                    i.addTempSkill('青龙_ban');
                   };  
                    }
@@ -48214,9 +48792,7 @@ return event.player.countCards('h')>=4||event.player.hp>=4;
  return player!=target;
  },
                 content:function (){
-               target.addSkill('束缚');
-               target.storage.束缚=4;
-               target.syncStorage('束缚');
+               target.cl_shufu(4,player);
  },
                 ai:{
                     order:10,
@@ -48472,7 +49048,7 @@ player.removeSkill('月亮伊布技能二');
  return player!=target&&!target.storage.燃烧;
  },
                 content:function (){
-               target.addSkill('燃烧');
+               target.cl_ranshao(player);
  },
                 ai:{
                     order:10,
@@ -48497,7 +49073,7 @@ player.removeSkill('月亮伊布技能二');
         });
         "step 1"
         if(result.judge<0){
-               trigger.source.addSkill('燃烧');
+               trigger.source.cl_ranshao(player);
         }
                 },
             },
@@ -49862,6 +50438,7 @@ else if (type == 'equip') {
                   },
                   forced:true,
                   direct:true,
+                  priority:9999999,
                   superCharlotte:true,
                   filter:function(event,player){
                     return event.cl_juehui_damage;
@@ -49929,6 +50506,13 @@ else if (type == 'equip') {
                   if(game.clsk_cbgm.includes(player.name))return true;
                 },
              content:function(){
+                 if(player.name=="SP塔露拉"){
+                    game.broadcastAll(function (player) {
+                ui.backgroundMusic.src=lib.assetURL+'extension/错乱时空/音频/怒号光明.mp3';
+                ui.backgroundMusic.loop = true;
+                game.clsk_bgm=true;
+            }, player);
+                 }
                  if(player.name=="庄方宜"){
                     game.broadcastAll(function (player) {
                 ui.backgroundMusic.src=lib.assetURL+'extension/错乱时空/音频/观陵水.mp3';
@@ -49956,6 +50540,20 @@ else if (type == 'equip') {
                   if(game.clsk_caudio.includes(player.name))return true;
                 },
              content:function(){
+                 if(get.translation(player)=="谋岁望"){
+                    game.broadcastAll(function (player) {
+                   game.playAudio('..', 'extension', '错乱时空', '音频','谋岁望登场.mp3');
+               ui.backgroundMusic.src=lib.assetURL+'extension/错乱时空/音频/千秋岁.mp3';
+                ui.backgroundMusic.loop = true;
+                game.clsk_bgm=true;
+            }, player);
+                 }
+                 if(get.translation(player)=="无前吕布"){
+                    game.broadcastAll(function (player) {
+                    game.playAudio('..', 'extension', '错乱时空', '音频','骁武1.mp3')
+                    player.say("别心怀侥幸了，你们不可能赢！");
+            }, player);
+                 }
                  if(player.name=="无敌"){
                     game.broadcastAll(function (player) {
                     game.playAudio('..', 'extension', '错乱时空', '音频','无敌登场.mp3')
@@ -49964,11 +50562,7 @@ else if (type == 'equip') {
                  }
                  if(player.name=="罪鸽子"){
                     player.clbrSetBar("hp", "当前罪孽值：", player.hp, player.maxHp,"#ff3333","<span class='blood_pulse_flow'>七宗罪鸽子精●傲慢</span>");
-                    game.broadcastAll(function (player) {
-            ui.backgroundMusic.src = lib.assetURL + 'extension/错乱时空/音频/仪礼.mp3';
-            ui.backgroundMusic.loop = true;
-            ui.backgroundMusic.play().catch(() => {});
-            }, player);
+                    player.cl_playBgm("仪礼",true);
                     player.playEffectCL(lib.skill.抗性.Effect);
                  }
                  if(player.name=="法纳斯"){
@@ -49997,10 +50591,13 @@ else if (type == 'equip') {
                     if(skinpath.includes("无上神·无敌1.jpg"))game.playAudio('..', 'extension', '错乱时空', '音频','无敌阵亡语音2.mp3');
             }, player);
                  }
+                 if(player.name=="传承赵云"){
+                     player.say("亢龙有悔，恨未除天狼于人间……");
+                 }
              },
             },
             "_武将锁":{
-                trigger:{global:['gameDrawAfter'],player:'enterGame'},
+                trigger:{global:['gameStart'],player:'enterGame'},
                 forced:true,
                 direct:true,
                 firstDo:true,
@@ -50781,9 +51378,7 @@ shuffledCards.forEach(cardData => {
                  usable:1,
                  equipSkill:true,
                  async content(event,trigger,player){
-                     trigger.player.addSkill('流血');
-                     trigger.player.storage.流血=1;       
-                     trigger.player.syncStorage('流血');
+                     trigger.player.cl_liuxue(1,player);
                  }
             },
             "wuqi_pigehutui": {
@@ -51652,9 +52247,7 @@ shuffledCards.forEach(cardData => {
                 subSkill:{
                     zd:{
                         content:function (){
-            trigger.target.addSkill('束缚');
-            trigger.target.storage.束缚=2;
-            trigger.target.syncStorage('束缚');
+            trigger.target.cl_shufu(2,player);
             },
                         trigger:{
                             player:"useCardToPlayered",
@@ -52135,6 +52728,9 @@ shuffledCards.forEach(cardData => {
                 filter:function (event,player){
             return !player.storage.做东;
     },
+                filterCard:true,
+                selectCard:2,
+                position:"he",
                 content:function (){
         player.changeHujia();
         player.storage.做东=target;
@@ -52263,7 +52859,7 @@ shuffledCards.forEach(cardData => {
                player.$draw();
                player.gain(game.createCard({name:'huogong',suit:'heart',number:'12'}));
                player.$draw();
-               trigger.player.addSkill('燃烧');
+               trigger.player.cl_ranshao(1,"add",player);
                 },
             },
             "血脉相连":{
@@ -52591,9 +53187,7 @@ shuffledCards.forEach(cardData => {
                             const level = battery.level;
                             var a=level*100;
                             var b=Math.ceil(a/30);
-                            trigger.player.addSkill('麻痹');
-                            trigger.player.storage.麻痹=b;       
-                            trigger.player.syncStorage('麻痹');
+                            trigger.player.cl_mabi(b,player);
                             player.changeZhuanhuanji('电击尻尾');
                             }else{
                                 game.log("由于设备未在充电，发动电击尻尾失败");
@@ -52619,9 +53213,7 @@ shuffledCards.forEach(cardData => {
                             const level = battery.level;
                             var a=(1-level)*100;
                             var b=Math.ceil(a/20);
-                            trigger.source.addSkill('束缚');
-                            trigger.source.storage.束缚=b;       
-                            trigger.source.syncStorage('束缚');
+                            trigger.source.cl_shufu(b,player);
                             player.changeZhuanhuanji('电击尻尾');
                             }else{
                                 game.log("由于设备正在充电，发动电击尻尾失败");
@@ -53277,7 +53869,7 @@ shuffledCards.forEach(cardData => {
                  });
                        "step 1"
                         if(result.judge>0){
-                           trigger.player.addTempSkill("缴械",{player:"phaseBegin"});
+                           trigger.player.cl_jiaoxie(player,{player:"phaseBegin"});
                     }
                    },
                         sub:true,
@@ -53340,7 +53932,7 @@ shuffledCards.forEach(cardData => {
                 },
                 content:function(){
                     "step 0"
-                    trigger.player.addTempSkill("缴械","phaseAfter");
+                    trigger.player.cl_jiaoxie(player,"phaseAfter");
                     event.players=game.filterPlayer(function(current){
             return player!=current&&trigger.player!=current&&get.distance(event.player,current)<=1;
         });
@@ -54672,18 +55264,7 @@ shuffledCards.forEach(cardData => {
                 content:function (){
         for(var i=0;i<game.players.length;i++){
            if(game.players[i]!=player){
-             if(game.players[i].storage.寒冷>0){
-              game.players[i].storage.寒冷=0;
-              game.players[i].syncStorage('寒冷');
-              game.players[i].removeSkill('寒冷');
-              game.players[i].addSkill('冻结');
-              game.players[i].storage.冻结=1;
-              game.players[i].syncStorage('冻结');
-               }else{
-              game.players[i].addSkill('寒冷');
-              game.players[i].storage.寒冷=1;
-              game.players[i].syncStorage('寒冷');
-             }
+             game.players[i].cl_hanleng(player);
            }
         }
     },
@@ -54716,33 +55297,11 @@ shuffledCards.forEach(cardData => {
                         content:function(){
                 player.draw();
                 if(trigger.player==player){
-                if(trigger.source.storage.寒冷>0){
-        trigger.source.storage.寒冷=0;
-        trigger.source.syncStorage('寒冷');
-        trigger.source.removeSkill('寒冷');
-        trigger.source.addSkill('冻结');
-        trigger.source.storage.冻结=3;
-        trigger.source.syncStorage('冻结');
-}else{
-    trigger.source.addSkill('寒冷');
-    trigger.source.storage.寒冷=3;
-    trigger.source.syncStorage('寒冷');
-}
+                trigger.source.cl_hanleng(3,player);
              }
                 if(trigger.source==player){
-                if(trigger.player.storage.寒冷>0){
-        trigger.player.storage.寒冷=0;
-        trigger.player.syncStorage('寒冷');
-        trigger.player.removeSkill('寒冷');
-        trigger.player.addSkill('冻结');
-        trigger.player.storage.冻结=3;
-        trigger.player.syncStorage('冻结');
-}else{
-    trigger.player.addSkill('寒冷');
-    trigger.player.storage.寒冷=3;
-    trigger.player.syncStorage('寒冷');
-}
-             }
+                trigger.player.cl_hanleng(3,player);
+              }
             },
                         sub:true,
                     },
@@ -55024,18 +55583,7 @@ shuffledCards.forEach(cardData => {
                 },
                 content:function(){
                     trigger.cancel();
-                    if(trigger.player.storage.寒冷>0){
-        trigger.player.storage.寒冷=0;
-        trigger.player.syncStorage('寒冷');
-        trigger.player.removeSkill('寒冷');
-        trigger.player.addSkill('冻结');
-        trigger.player.storage.冻结=2;
-        trigger.player.syncStorage('冻结');
-}else{
-    trigger.player.addSkill('寒冷');
-    trigger.player.storage.寒冷=2;
-    trigger.player.syncStorage('寒冷');
-}
+                    trigger.player.cl_hanleng(2,player);
                 },
                         popup: false,
                         sub:true,
@@ -55850,11 +56398,11 @@ shuffledCards.forEach(cardData => {
            var att=get.attitude(player,trigger.player);
            if(att>0){
                   if(choices.length>1)return ["选项一","选项二"].randomGet();
-                  else "选项一";
+                  else return "选项一";
            }else{
                   if(choices.length>2)return ["选项一","选项二","选项三"].randomGet();
                   if(choices.length>1)return ["选项一","选项二"].randomGet();
-                  else "选项一";
+                  else return "选项一";
            }
         });
             if (control=="选项一"||control=="选项二"||control=="选项三") {
@@ -57307,7 +57855,6 @@ shuffledCards.forEach(cardData => {
                      player.useCard({name:'sha'},targets[i],false);  
                    }
                    game.broadcastAll(function (player) {
-                   player.changeHujia();
                     var skinpath = game.clsk_getPlayerSkinPath(player);
                     if(skinpath.includes("无上神·无敌1.jpg")){
                     game.playAudio('..', 'extension', '错乱时空', '音频','浩宇无上语音3.mp3');
@@ -57576,7 +58123,7 @@ shuffledCards.forEach(cardData => {
               if(result.bool){
             for(var i=0;i<result.targets.length;i++){
                player.logSkill('虚无天邪',result.targets[i]);
-               result.targets[i].addSkill('燃烧');
+               result.targets[i].cl_ranshao(player);
             }
         }
                 },
@@ -57738,9 +58285,7 @@ shuffledCards.forEach(cardData => {
                 forced:true,
                 nobracket:true,
                 content:function (){
-        trigger.player.addSkill("回复封锁");
-        trigger.player.storage.回复封锁=3;
-        trigger.player.syncStorage("回复封锁");
+        trigger.player.cl_banrecover(3,player);
     },
                 group:["寂灭粉碎_ban"],
                 subSkill:{
@@ -59002,9 +59547,7 @@ shuffledCards.forEach(cardData => {
                 },
                 content:function(){
                   trigger.target.gl_changeMp(-1,'cl_tongling');
-                  trigger.target.addSkill("回复封锁");
-                  trigger.target.storage.回复封锁=2;
-                  trigger.target.syncStorage("回复封锁");
+                  trigger.player.cl_banrecover(2,player);
                 }
             },
             "绝对零解":{
@@ -59579,9 +60122,7 @@ shuffledCards.forEach(cardData => {
                        }
                     },
                     content:function(){
-                      player.addSkill('制裁');
-                      player.storage.制裁=1;
-                      player.syncStorage('制裁');
+                      player.cl_zhicai(1);
                       if(trigger.name=="damage"){
                       trigger.num+=2;
                       trigger.cancel = () => { };
@@ -59632,7 +60173,7 @@ shuffledCards.forEach(cardData => {
             },
             "天下劫":{
                audio:"ext:错乱时空/音频:1",
-               intro:{
+                intro:{
                     content:"limited",
                 },
                 nobracket: true,
@@ -60153,9 +60694,7 @@ shuffledCards.forEach(cardData => {
                      },
                      content:function(){
                          player.storage.赤霄·天喟_damage++;
-                         trigger.player.addSkill('制裁');
-                         trigger.player.storage.制裁=1;
-                         trigger.player.syncStorage('制裁');
+                         trigger.player.cl_zhicai(player);
                          trigger.num++;
                          if(player.storage.赤霄·天喟_damage==1)player.useCard({name:"sha",nature:"fire",cl_chixiaotiankui:true},trigger.player.previous,false);
                          if(player.storage.赤霄·天喟_damage==2)player.useCard({name:"sha",nature:"fire",cl_chixiaotiankui:true},trigger.player.next,false);
@@ -60261,7 +60800,7 @@ shuffledCards.forEach(cardData => {
             var current=event.players.shift();
             player.line(current);
             current.damage("fire");
-            current.addSkill("燃烧");
+            current.cl_ranshao(player);
             event.redo();
         }
                 }
@@ -61471,7 +62010,7 @@ shuffledCards.forEach(cardData => {
             "cl_plunhuileyuan":{
                trigger:{
                     player:["enterGame"],
-                    global:"gameStart",
+                    global:"gameDrawAfter",
                 },
                 forced:true,
                 nobracket:true,
@@ -61537,11 +62076,11 @@ shuffledCards.forEach(cardData => {
            var att=get.attitude(player,trigger.player);
            if(att>0){
                   if(choices.length>1)return ["选项一","选项二"].randomGet();
-                  else "选项一";
+                  else return "选项一";
            }else{
                   if(choices.length>2)return ["选项一","选项二","选项三"].randomGet();
                   if(choices.length>1)return ["选项一","选项二"].randomGet();
-                  else "选项一";
+                  else return "选项一";
            }
         });
             if (control=="选项一"||control=="选项二"||control=="选项三") {
@@ -61758,9 +62297,7 @@ shuffledCards.forEach(cardData => {
                  if(trigger.source==player){
                    const {result:{judge}} = await player.judge('堕梦',function(card){return (get.color(card)=='black')?1.5:-0.5});
                    if(judge>0){
-                       trigger.player.addSkill("麻痹");
-                       trigger.player.storage.麻痹=2;
-                       trigger.player.syncStorage("麻痹");
+                       trigger.player.cl_mabi(2,player);
                    }
                  }
                 }
@@ -61786,9 +62323,7 @@ shuffledCards.forEach(cardData => {
                   return black;
                 },
                 content:function (){
-                       target.addSkill("麻痹");
-                       target.storage.麻痹=3;
-                       target.syncStorage("麻痹");
+                       target.cl_mabi(3,player);
                 },
                 ai:{
                     order:10,
@@ -61817,9 +62352,7 @@ shuffledCards.forEach(cardData => {
                 },           
                  content:function(){
                    player.discard(player.getCards('h'));
-                   target.addSkill("麻痹");
-                   target.storage.麻痹=1;
-                   target.syncStorage("麻痹");
+                   target.cl_mabi(1,player);
                    player.storage.空剧场=true;
                 },
                 ai:{
@@ -62358,9 +62891,7 @@ shuffledCards.forEach(cardData => {
                   content:function(){
                       player.chooseToDiscard("he",true);
                       trigger.target.chooseToDiscard("he",true);
-                       trigger.target.addSkill('制裁');
-                       trigger.target.storage.制裁=1;
-                       trigger.target.syncStorage('制裁');  
+                       trigger.target.cl_zhicai(player);
                       trigger.baseDamage++;
                   }
             },
@@ -62876,9 +63407,7 @@ shuffledCards.forEach(cardData => {
                    return event.player!=player&&event.card?.name=="sha"&&player.storage.圣光吟诵_sha&&get.translation(player).indexOf("圣灵谱尼")>=0;
                 },
                 content:function(){
-                   trigger.player.addSkill("麻痹");
-                   trigger.player.storage.麻痹=7;
-                   trigger.player.syncStorage("麻痹");
+                   trigger.player.cl_mabi(7,player);
                    player.storage.圣光吟诵_sha=false;
                 },
                 group:["圣光吟诵_miss","圣光吟诵_suo","圣光吟诵_hp","圣光吟诵_time","圣光吟诵_damage"],
@@ -63814,8 +64343,8 @@ else if (type == 'equip') {
                      return !player.storage.无拘的锋芒.includes(event.player);
                 },
                 content:function(){
-                    if(typeof lib.config.clsk_jswj.SP推进之王_mingzuo=="number"&&!lib.config.clsk_jswj.SP推进之王_mingzuo>1)trigger.player.addTempSkill("缴械","phaseAfter");
-                    if(typeof lib.config.clsk_jswj.SP推进之王_mingzuo=="number"&&lib.config.clsk_jswj.SP推进之王_mingzuo>1)trigger.player.addTempSkill("缴械",{player:"phaseAfter"});
+                    if(typeof lib.config.clsk_jswj.SP推进之王_mingzuo=="number"&&!lib.config.clsk_jswj.SP推进之王_mingzuo>1)trigger.player.cl_jiaoxie(player,"phaseAfter");
+                    if(typeof lib.config.clsk_jswj.SP推进之王_mingzuo=="number"&&lib.config.clsk_jswj.SP推进之王_mingzuo>1)trigger.player.cl_jiaoxie(player,{player:"phaseAfter"});
                     player.storage.无拘的锋芒.push(trigger.player);
                 }
             },
@@ -64383,9 +64912,7 @@ else if (type == 'equip') {
                 forced:true,
                 content:function(){
                    trigger.player.loseHp();
-                   trigger.player.addSkill('制裁');
-                   trigger.player.storage.制裁=2;
-                   trigger.player.syncStorage('制裁');  
+                   trigger.player.cl_zhicai(2,player);
                 },
             },
             "黄金的狂喜":{
@@ -64721,7 +65248,7 @@ else if (type == 'equip') {
                 },
                 forced:true,
                 filter:function(event,player){
-                    return event.target!=player&&player.countCards('h',{color:'red'})>0&&event.card?.nature=="fire"&&event.card.name=="sha";
+                    return event.target!=player&&event.card?.nature=="fire"&&event.card.name=="sha";
                 },
                 content:function(){
                    trigger.target.lose(trigger.target.getCards('he',{color:'red'}),ui.special);
@@ -64775,13 +65302,17 @@ else if (type == 'equip') {
                        trigger.player.storage.燃烧=0;
                        trigger.player.removeSkill("燃烧");
                        const {result:{links}} = await player.chooseButton(["选择其一个限定技视为未发动", [
-                        [player.awakenedSkills.filter(i => player.getSkills(false, false, false).includes(i) && get.info(i).limited)].map(i => [i, lib.translate[i] + "：" + lib.translate[i + "_info"]]), "textbutton"
-                    ]]).set("ai", button => {
-                        return button.link == _status.event.random;
-                    }).set("random", player.awakenedSkills.filter(i => player.getSkills(false, false, false).includes(i) && get.info(i).limited).randomGet())
+    player.awakenedSkills
+        .filter(i => player.getSkills(false, false, false).includes(i) && get.info(i).limited)
+        .map(i => [i, lib.translate[i] + "：" + lib.translate[i + "_info"]]),
+    "textbutton"
+]]).set("ai", button => {
+    return button.link == _status.event.random;
+}).set("random", player.awakenedSkills.filter(i => player.getSkills(false, false, false).includes(i) && get.info(i).limited).randomGet())
+if(links)player.restoreSkill(links[0]);
                     if(links)player.restoreSkill(links[0]);
                     }else{
-                       trigger.player.addSkill("燃烧");
+                       trigger.player.cl_ranshao(player);
                     }                   
                  }
             },
@@ -64902,16 +65433,10 @@ else if (type == 'equip') {
         }
         "step 2"
         if(result.suit=='club'){
-             event.target.addSkill("麻痹");
-             if(!event.target.storage.麻痹)event.target.storage.麻痹=1;
-             else event.target.storage.麻痹+=1;
-             event.target.syncStorage("麻痹");
+             event.target.cl_mabi(1,"add",player);
         }
         else if(result.suit=='spade'){
-             event.target.addSkill("麻痹");
-             if(!event.target.storage.麻痹)event.target.storage.麻痹=2;
-             else event.target.storage.麻痹+=2;
-             event.target.syncStorage("麻痹");
+             event.target.cl_mabi(2,"add",player);
         }
     },
                 ai:{
@@ -64976,10 +65501,7 @@ else if (type == 'equip') {
         }).length;
                      if(num>0){
                        target.damage(num,"thunder");
-                       target.addSkill("麻痹");
-                       if(!target.storage.麻痹)target.storage.麻痹=num;
-                       target.storage.麻痹+=num;
-                       target.syncStorage("麻痹");
+                       target.cl_mabi(num,"add",player);;
                      }                    
                 },
                 ai:{
@@ -65003,12 +65525,7 @@ else if (type == 'equip') {
                 },
                 content:function(){
                   trigger.player.addSkill("麻痹");
-                  if(!trigger.player.storage.麻痹){
-                     trigger.player.storage.麻痹=1;
-                  }else{
-                     trigger.player.storage.麻痹+=1;
-                  }
-                  trigger.player.syncStorage("麻痹");
+                  trigger.player.cl_mabi(1,"add",player);;
                 },
             },
             "惊霆诀":{
@@ -66506,9 +67023,7 @@ return list.filter(info => typeof info === "string" && info.startsWith(prefix))
                    return get.tag(event.card, "damage")&&player.storage.克制.includes("魏")&&event.target.group=="wei";
                 },
                 content:function(){
-                   trigger.target.addSkill('制裁');
-                   trigger.target.storage.制裁=1;
-                   trigger.target.syncStorage('制裁');  
+                   trigger.target.cl_zhicai(player);
                 },
                          sourceSkill:"克制",
                          sub:true,
@@ -67373,7 +67888,7 @@ else if (type == 'equip') {
             return 1.5;
             });
                   if(judge<0){
-                        trigger.player.addSkill("燃烧");
+                        trigger.player.cl_ranshao(player);
                   }                   
               },
             },
@@ -67394,9 +67909,7 @@ else if (type == 'equip') {
         });
         "step 1"
         if(result.bool){
-            trigger.player.addSkill("流血");
-            trigger.player.storage.流血=2;       
-            trigger.player.syncStorage("流血");
+            trigger.player.cl_liuxue(2,player);
         }
                 },
             },
@@ -68271,9 +68784,7 @@ else if (type == 'equip') {
                       if(target.hasSkill("制裁")){
                           target.removeSkill("制裁");
                       }else{
-                           target.addSkill('制裁');
-                           target.storage.制裁=3650;
-                           target.syncStorage('制裁');;
+                           target.cl_zhicai(3650,player);
                       }
                     }
                  }
@@ -69727,8 +70238,8 @@ player.removeSkill('葱游兵技能一');
                       content:function(){
                          if(trigger.name=="gainMaxHp"){
                          player.changeMaxSoul(trigger.num);
-                         if(player.maxHp>=3&&player.maxHp<5)player.node.avatar.setBackgroundImage('extension/错乱时空/提雷克二.jpg');
-                         if(player.maxHp>=5)player.node.avatar.setBackgroundImage('extension/错乱时空/提雷克三.jpg');
+                         if(player.maxHp>=3&&player.maxHp<5)game.broadcastAll(function (player) {player.node.avatar.setBackgroundImage('extension/错乱时空/提雷克二.jpg');}, player);
+                         if(player.maxHp>=5)game.broadcastAll(function (player) {player.node.avatar.setBackgroundImage('extension/错乱时空/提雷克三.jpg');}, player);
                          }
                          if(trigger.name=="recover")player.soulRecover(trigger.num);
                       },
@@ -69907,7 +70418,7 @@ player.removeSkill('葱游兵技能一');
                     if(player.storage.溺落低语.length>0)return true;
                 },
                 content:function(){
-                   trigger.cancel();
+                   if(trigger.name=="die")trigger.cancel();
                    player.reinit(player.name,player.storage.溺落低语[0]);
                    player.hp=player.storage.溺落低语[1];
                    player.maxHp=player.storage.溺落低语[2];
@@ -72107,18 +72618,7 @@ player.removeSkill('葱游兵技能一');
             var a=event.num>=3?3:2;
             for(var i=0;i<result.targets.length;i++){
                player.logSkill('寒鹿冰刺',result.targets[i]);
-               if(result.targets[i].storage.寒冷>0){
-        result.targets[i].storage.寒冷=a;
-        result.targets[i].syncStorage('寒冷');
-        result.targets[i].removeSkill('寒冷');
-        result.targets[i].addSkill('冻结');
-        result.targets[i].storage.冻结=a;
-        result.targets[i].syncStorage('冻结');
-}else{
-    result.targets[i].addSkill('寒冷');
-    result.targets[i].storage.寒冷=a;
-    result.targets[i].syncStorage('寒冷');
-}
+               result.targets[i].cl_hanleng(a,player);
             }
         }
     },
@@ -72145,19 +72645,8 @@ player.removeSkill('葱游兵技能一');
     },
                 forced:true,
                 content:function (){
-        if(trigger.player.storage.寒冷>0){
-            trigger.player.storage.寒冷=0;
-            trigger.player.syncStorage('寒冷');  
-           trigger.player.removeSkill('寒冷');
-            trigger.player.addSkill('冻结');
-            trigger.player.storage.冻结=2;
-            trigger.player.syncStorage('冻结');
-        }else{
-          trigger.player.addSkill('寒冷');
-            trigger.player.storage.寒冷=2;
-            trigger.player.syncStorage('寒冷');  
-        }        
-    },
+                trigger.player.cl_hanleng(2,player);
+               },
                 nobracket:true,
             },
             "蛮熊震怒":{
@@ -72270,8 +72759,7 @@ player.removeSkill('葱游兵技能一');
                 },
                 content:function (){
                      player.changeZhuanhuanji('木灵之力');
-                     target.addSkill("束缚");
-                     target.storage.束缚=3;                       target.syncStorage('束缚');                   
+                     target.cl_shufu(3,player);
                 },
                 ai:{
                     order:10,
@@ -73537,7 +74025,7 @@ var b = player.storage.暴武maxHp !== undefined ? player.storage.暴武maxHp : 
                  subSkill:{
                      target:{
                      trigger:{
-                    player:"damageBefore",
+                    player:["damageBefore","loseHpBefore"],
                 },
                 filter:function(event,player){
                    return player.name=="界重岳"
@@ -73548,7 +74036,10 @@ var b = player.storage.暴武maxHp !== undefined ? player.storage.暴武maxHp : 
     },
                          mod:{
                     targetEnabled:function (card,player,target,now){
-           if(target!=player&&target.name=="界重岳") return false;
+           var a=game.hasPlayer(current=>current.hasSkill("不似"));
+           if(a){
+                        if(target!=player&&target.name=="界重岳") return false;
+           }
         },
                 },
                          silent: true,
@@ -74073,9 +74564,7 @@ var b = player.storage.暴武maxHp !== undefined ? player.storage.暴武maxHp : 
                     return event.hasNature('fire');
                 },
                 content: function () {
-                    player.addSkill('燃烧');
-                    if(!player.storage.燃烧||player.storage.燃烧<2)player.storage.燃烧=2;
-                    player.syncStorage("燃烧");
+                    player.cl_ranshao(player,2)
                 },
             },
             // 魂裂之咒：回复体力时失去等量体力上限
@@ -74127,7 +74616,8 @@ var b = player.storage.暴武maxHp !== undefined ? player.storage.暴武maxHp : 
                     if(event.getParent(2).name!="qizhou_fenghuo")return true;
                 },
                 content: function () {
-                    if (Math.random() < 0.5) {
+                    var a=player.hp/100;
+                    if (Math.random() < a) {
                         player.draw();
                     }
                 },
@@ -74164,7 +74654,7 @@ var b = player.storage.暴武maxHp !== undefined ? player.storage.暴武maxHp : 
                 },
             },
 
-            // 附魔之福：使用基本牌50%概率不消耗
+            // 附魔之福：使用基本牌0%概率不消耗
             qizhou_fumo: {
                 trigger: { player: ['useCard', 'useCardAfter'] },
                 forced: true,
@@ -74216,7 +74706,7 @@ var b = player.storage.暴武maxHp !== undefined ? player.storage.暴武maxHp : 
                     return event.num > 0;
                 },
                 content: function () {
-                    player.gainMaxHp(trigger.num * 2);
+                    player.gainMaxHp(Math.floor(trigger.num * 2));
                 },
             },
 
@@ -74283,9 +74773,6 @@ var b = player.storage.暴武maxHp !== undefined ? player.storage.暴武maxHp : 
     for (let i = 0; i < nodes.length; i++) {
       const c = nodes[i];
       if (!c || c.name != "歼灭战术装备") continue;
-      const st = (c.subtypes && c.subtypes[0]) || c.subtype;
-      if (st != subtype) continue;
-
       c.subtype = subtype;
       c.subtypes = [subtype];
       const card = get.autoViewAs(c);
@@ -74326,7 +74813,8 @@ var b = player.storage.暴武maxHp !== undefined ? player.storage.暴武maxHp : 
                 num += 1;
               }
             }
-            return distance+num;
+            var zz=Math.min(num,3);
+            return distance+zz;
             }
           },
           maxHandcard:function (player,num){
@@ -74393,7 +74881,7 @@ var b = player.storage.暴武maxHp !== undefined ? player.storage.暴武maxHp : 
   const card = get.autoViewAs(oldCard);
   card.subtype = control;
   card.subtypes = [control];
-  source.line(target);
+  source.line(target,'thunder');
   await target.equip(card);
   game.broadcastAll(
 					(cardx) => {
@@ -74544,6 +75032,3585 @@ var b = player.storage.暴武maxHp !== undefined ? player.storage.暴武maxHp : 
             player.addTempSkill("dieyuan2","phaseAfter");
                }
             },
+            "遗体": {
+        mark: true,
+        intro: {
+          content: "当前有#个遗体标记",
+        },
+      },
+
+      // 【D4C】
+      "D4C": {
+        locked: true,
+        trigger: { player: "dying" },
+        round:1,
+        nobracket:true,
+        content() {
+          "step 0";
+          player.recover(player.maxHp-player.hp);
+          "step 1"
+                   player.classList.remove('turnedover');
+                   player.removeLink();
+                   ui.clear();
+                   
+                "step 1"
+             var name=player.name;
+               var skill=lib.character[name][3]; 
+               var skills=player.getSkills(true,false);
+               var bmd=['遗体',"D4C_roundcount","爱之列车"];
+               for(var i=0;i<skills.length;i++){
+            if(!skill.includes(skills[i])&&!bmd.includes(i)){
+                player.removeSkill(skills[i]);
+                delete player.storage[skills[i]];
+               }
+        }  
+         "step 2"
+         var name=player.name;
+               var skill=lib.character[name][3]; 
+               var bmd=['遗体',"D4C_roundcount"];
+               for(var i in player.storage){
+              if(!skill.includes(lib.skill[i])&&!bmd.includes(i))player.removeMark(i,player.countMark(i));    
+       }
+          player.discard(player.getCards("hej"));
+          player.draw(2);
+        },
+      },
+           "平行世界": {
+        trigger: { global: "gainAfter" },
+        filter(event, player) {
+             if(event.parent.name!="draw")return;
+             return event.getParent(2).name!="平行世界";
+        },
+        forced:true,
+        nobracket:true,
+        async content(event,trigger,player) {
+         const {result:{bool}} = await trigger.player.chooseBool("是否发动【平行世界】额外摸一张牌？");
+         if(!bool)return;
+         const next = trigger.player.draw();
+        next.gaintag.add("平行世界");
+        const result = (await next.forResult()).cards;
+        if (result?.length) {
+          var sameName = trigger.cards.find(function (c) {
+            return c.name == result[0].name;
+          });
+
+          if (sameName) {
+            var original = sameName;
+            trigger.player.lose([result[0], original],ui.special);
+            trigger.player.damage(1,"nosource");
+            await player.addMark("遗体", 1, false);
+            await player.markSkill("遗体");
+            if(player.countMark('遗体')>=9&&!player.hasSkill("爱之列车")){
+             game.broadcastAll(function (player) {
+                player.node.avatar.setBackgroundImage('extension/错乱时空/瓦伦泰觉醒.jpg');
+            }, player);
+             player.addSkill("爱之列车");
+            }
+          }
+        }
+        },
+         derivation:["爱之列车"],
+      },
+      "爱之列车": {
+        trigger: { player: "damageBegin" },
+        forced: false,
+        filter(event, player) {
+          return event.num > 0;
+        },
+        nobracket:true,
+        async content(event,trigger,player) {
+          const {result:{bool,judge,color}} = await player.judge();
+               if(color=="red"){
+                  var a=game.filterPlayer(function(current){
+            return current!=player;
+        });
+                  trigger.player=a.randomGet();
+               }
+        },
+      },
+            "晦明": {
+                zhuanhuanji: true,
+                mark: true,
+                marktext: "☯",
+                enable: "phaseUse",
+                usable: 1,
+                init: function (player) {
+                    if (typeof player.storage.晦明 != "boolean") {
+                        player.storage.晦明 = false;
+                    }
+                },
+                intro: {
+                    content: function (storage) {
+                        return "当前状态：" + (storage ? "阳" : "阴")+"<br>发动时"+ (storage ? "摸一张牌" : "回复一点体力");
+                    },
+                },
+                content: function () {
+                    if (player.storage.晦明) {
+                        player.draw();
+                    } else {
+                        player.recover();
+                    }
+                    player.changeZhuanhuanji("晦明");
+                },
+                group: ["晦明_damage"],
+                ai: {
+                    order: 10,
+                    result: {
+                        player: 1,
+                    },
+                },
+                subSkill:{
+                   damage: {
+                trigger: { source: "damageBegin" },
+                filter: function (event, player) {
+                    return event.player.hasSkill("晦明");
+                },
+                forced:true,
+                content: function () {
+                    if (player.storage.晦明 !== trigger.player.storage.晦明) {
+                        trigger.num++;
+                    } else {
+                        trigger.num--;
+                    }
+                },
+                sub:true,
+                sourceSkill:"晦明",
+            },
+                }
+            },
+            "相合": {
+                zhuanhuanji: true,
+                mark: true,
+                enable: "phaseUse",
+                usable: 1,
+                marktext: "☯",
+                intro: {
+                    content: function (storage) {
+                        return "当前状态：" + (storage ? "阳" : "阴")+"<br>"+(storage ? "对目标使用一张【火攻】" : "令目标横置");
+                    },
+                },
+                group: ["相合_start"],
+                content: function () {
+                    "step 0";
+                    player.chooseTarget("相合：选择一名角色", true).set("filterTarget", function (card, player, target) {
+                        return target.getSkills().some(function (skill) {
+                            var info = get.info(skill);
+                            return info && info.zhuanhuanji;
+                        });
+                    });
+                    "step 1";
+                    if (!result.bool) {
+                        event.finish();
+                        return;
+                    }
+                    var target = result.targets[0];
+                    event.target = target;
+                    var skills = target.getSkills().filter(function (skill) {
+                        var info = get.info(skill);
+                        return info && info.zhuanhuanji;
+                    });
+                    if (!skills.length) {
+                        event.finish();
+                        return;
+                    }
+                    var buttons = skills.map(function (skill) {
+                        return [skill, get.translation(skill)+"："+get.skillInfoTranslation(skill)];
+                    });
+                    player.chooseButton(["相合：选择其一个转换技", [buttons,"textbutton"]], true);
+                    "step 2";
+                    if (!result.bool) {
+                        event.finish();
+                        return;
+                    }
+                    var skill = result.links[0];
+                    var target = event.target;
+
+                    if (player.storage.相合) {
+                        // 阳：视为对其使用一张火攻
+                        if (target.countCards("h") > 0) {
+                            player.useCard({ name: "huogong" }, target);
+                        }
+                    } else {
+                        // 阴：令其横置
+                        target.link(true);
+                    }
+
+                    if (target.hasSkill(skill)) {
+                        target.changeZhuanhuanji(skill);
+                    }
+                    player.changeZhuanhuanji("相合");
+                },
+                subSkill:{
+                   start:{
+                trigger: {
+                   global: "gameStart",
+                   player: "enterGame",
+               },
+                forced: true,
+                content: function () {
+                    game.players.forEach(function (p) {
+                        if (!p.hasSkill("晦明")) {
+                            p.addSkill("晦明");
+                        }
+                    });
+                },
+            sub:true,
+            sourceSkill:"相合",
+            },
+                }
+            },
+            "离聚": {
+                zhuanhuanji: true,
+                mark: true,
+                enable: "phaseUse",
+                usable: 1,
+                marktext: "☯",
+                intro: {
+                    content: function (storage,player,skill) {
+                        var black = player.countCards("h", { color: "black" });
+                        var red = player.countCards("h", { color: "red" });
+                        var num = Math.abs(black - red);
+                        return "当前状态：" + (storage ? "阳" : "阴")+"<br>"+(storage ? "弃置"+num+"张"+(red>black?"红色牌":"黑色牌")+"若你失去了红色牌，流失一点体力" : "获得"+num+"张"+(red>black?"黑色牌":"红色牌")+"若你获得了黑色牌，流失一点体力");
+                    },
+                },
+                filter: function (event, player) {
+                    var black = player.countCards("h", { color: "black" });
+                    var red = player.countCards("h", { color: "red" });
+                    if (black == red) return false;
+                    return true;
+                },
+                content: function () {
+                    var black = player.countCards("h", { color: "black" });
+                    var red = player.countCards("h", { color: "red" });
+                    var num = Math.abs(black - red);
+
+                    if (player.storage.离聚) {
+                        // 阳：失去数量高的那种颜色的牌
+                        var color = black > red ? "black" : "red";
+                        player.chooseToDiscard(num, "h", { color: color }, true);
+                        // 若失去的是红色牌，流失 1 点体力
+                        if (color == "red") player.loseHp(1);
+                    } else {
+                        // 阴：获得数量低的那种颜色的牌
+                        var color = black < red ? "black" : "red";
+                        var cards = [];
+                        var pile = ui.cardPile;
+                        for (var i = 0; i < pile.childNodes.length && cards.length < num; i++) {
+                            var card = pile.childNodes[i];
+                            if (get.color(card) == color) {
+                                cards.push(card);
+                            }
+                        }
+                        if (cards.length) {
+                            player.gain(cards, "draw");
+                        }
+                        // 若获得的是黑色牌，流失 1 点体力
+                        if (color == "black") player.loseHp(1);
+                    }
+
+                    player.changeZhuanhuanji("离聚");
+                },
+            },
+            "化易": {
+    zhuanhuanji: true,
+    mark: true,
+    enable: "phaseUse",
+    usable: 1,
+    marktext: "☯",
+    intro: {
+        content: function (storage) {
+            return "当前状态：" + (storage ? "阳" : "阴")+"<br>"+(storage ? "令一名角色回复一点体力" : "对一名角色造成一点伤害");
+        },
+    },
+    filter: function (event, player) {
+        return (
+            player.countCards("h", { color: "black" }) > 0 &&
+            player.countCards("h", { color: "red" }) > 0
+        );
+    },
+    filterCard: function (card, player) {
+        var color = get.color(card, player);
+        if (color != "black" && color != "red") return false;
+        return !ui.selected.cards.some(function (cardx) {
+            return get.color(cardx, player) == color;
+        });
+    },
+    selectCard: 2,
+    complexCard: true,
+    complexSelect: true,
+    selectTarget: 1,
+    filterTarget: true,
+    content: function () {
+        if (player.storage.化易) {
+            target.recover();
+        } else {
+            target.damage(1);
+        }
+        player.changeZhuanhuanji("化易");
+    },
+
+    ai: {
+        order: 8,
+        result: {
+            target: function (player, target) {
+                if (player.storage.化易) {
+                    return target.hp < target.maxHp ? 1 : 0;
+                }
+                return -1;
+            },
+        },
+    },
+},
+           "夺炁": {
+    audio:"ext:错乱时空/音频:2",
+	trigger: { global: "phaseBeforeEnd" },
+	filter(event, player) {
+		return event.skill!="夺炁"&&!player.storage.夺炁_used;
+	},
+	group: ["夺炁_qi", "夺炁_gainMark", "夺炁_nocount"],
+	async content(event, trigger, player) {
+		player.storage.夺炁_used = true;
+
+		const card = get.cardPile2(c =>
+			c.name == "sha" || get.cardDescription(c, player).includes("【杀】")
+		);
+		if (card) {
+			await player.gain({
+				cards: [card],
+				animate: "gain2",
+				gaintag: ["夺炁_card"],
+			});
+		}
+		player.addTempSkill("夺炁_damage", { global: "phaseAfter" });
+		player
+            .when({ player: "phaseBegin" }, false)
+            .assign({ firstDo: true })
+            .filter(evt => evt.skill == "夺炁")
+            .step(async () => {
+                player.addTempSkill("夺炁_limit", { global: "phaseAfter" });
+            })
+            .finish();
+		const next = player.insertPhase();
+		next._noTurnOver = true;
+		next.set("phaseList", ["phaseUse"]);
+	},
+	subSkill: {
+		qi: {
+			trigger: { global: "phaseBefore", player: "enterGame" },
+			forced: true, popup: false, sub: true,
+			filter(event, player) {
+				return (event.name != "phase" || game.phaseNumber == 0)
+					&& (player._start_cards || []).length > 0;
+			},
+			async content(event, trigger, player) {
+				_status.夺炁_map ??= {};
+				(player._start_cards || []).forEach(c => {
+					_status.夺炁_map[c.cardid] = true;
+				});
+				player.addGaintag(player._start_cards || [], "炁");
+			},
+			"skill_id": "夺炁_qi", sub: true, sourceSkill: "夺炁", "_priority": 0,
+		},
+		gainMark: {
+			trigger: { global: "gainAfter" },
+			forced: true, popup: false, sub: true,
+			filter(event, player) {
+				if (event.player === player) return true;
+				const map = _status.夺炁_map || {};
+				return event.cards?.some(c => map[c.cardid] && !c.hasGaintag("炁"));
+			},
+			async content(event, trigger, player) {
+				const map = _status.夺炁_map ??= {};
+				const isLvbuGain = trigger.player == player;
+
+				trigger.cards.forEach(c => {
+					if (isLvbuGain) {
+						map[c.cardid] = true;
+						if (!c.hasGaintag("炁")) c.addGaintag("炁");
+					} else if (map[c.cardid]) {
+						if (!c.hasGaintag("炁")) c.addGaintag("炁");
+					}
+				});
+			},
+			"skill_id": "夺炁_gainMark", sub: true, sourceSkill: "夺炁", "_priority": 0,
+		},
+		nocount: {
+			inherit: "nocount",
+			charlotte: true, forced: true, popup: false, firstDo: true, sub: true,
+			trigger: { player: "useCard1" },
+			mod: {
+				cardUsable(card) {
+					if (get.number(card) === "unsure"
+						|| card.cards?.some(c => c.hasGaintag("夺炁_card"))) {
+						return Infinity;
+					}
+				},
+			},
+			filter(event, player) {
+				return (
+					event.addCount !== false &&
+					player.hasHistory("lose", evt => {
+						if ((evt.relatedEvent || evt.getParent()) !== event) return false;
+						return Object.values(evt.gaintag_map).flat().includes("夺炁_card");
+					})
+				);
+			},
+			async content(event, trigger, player) {
+				trigger.addCount = false;
+				const stat = player.getStat().card, name = trigger.card.name;
+				if (typeof stat[name] == "number") stat[name]--;
+				game.log(trigger.card, "不计入次数");
+			},
+			"skill_id": "夺炁_nocount", sub: true, sourceSkill: "夺炁", "_priority": 0,
+		},
+		limit: {
+			charlotte: true,
+			mod: {
+				cardEnabled(card) { if (get.type(card) == "delay") return false; },
+				cardSavable(card) { if (get.type(card) == "delay") return false; },
+			},
+			"skill_id": "夺炁_limit", sub: true, sourceSkill: "夺炁", "_priority": 0,
+		},
+		damage: {
+			charlotte: true,
+			trigger: { player: "damageBegin1" },
+			forced: true, popup: false,
+			async content(event, trigger, player) {
+				trigger.num++;
+			},
+			"skill_id": "夺炁_damage", sub: true, sourceSkill: "夺炁", "_priority": 0,
+		},
+	},
+},
+          "骁武": {
+    audio:"ext:错乱时空/音频:2",
+	locked: true,
+	trigger: { source: "damageSource" },
+	forced: true,
+	usable:3,
+	async content(event, trigger, player) {
+		player.storage.夺炁_used = false;
+		const map = _status.夺炁_map || {};
+		const filterCard = card => map[card.cardid];
+
+		const discardCards = [...ui.discardPile.childNodes].filter(filterCard);
+		const pileCards = [...ui.cardPile.childNodes].filter(filterCard);
+		let fieldCards = [];
+		game.filterPlayer(p => p !== player).forEach(p => {
+			fieldCards = fieldCards.concat(p.getCards("hej", filterCard));
+		});
+		for (const cards of [discardCards, pileCards, fieldCards]) {
+			if (!cards.length) continue;
+			const card = cards.randomGet();
+			if (get.owner(card)) {
+				await player.gain(card, "give", get.owner(card));
+			} else {
+				await player.gain(card, "gain2");
+			}
+		}
+	},
+},
+            "无前无双":{
+    audio:"ext:错乱时空/音频:2",
+    trigger: {
+        source: "damageBegin1",
+    },
+    filter(event, player) {
+        const target = event.player;
+        const evtx = event.getParent(2);
+        const card = event.card;
+        const name = card?.name;
+        if (!card || !["sha", "juedou"].includes(name)) {
+            return false;
+        }
+        if (name == "sha") {
+            return !target.hasHistory("useCard", evt => {
+                return evt.card.name == "shan" && evt.respondTo && evt.getParent(3) == evtx;
+            });
+        }
+        return !target.hasHistory("respond", evt => {
+            return evt.card.name == "sha" && evt.respondTo && evt.getParent(3) == evtx;
+        });
+    },
+    forced: true,
+    logTarget: "player",
+    usable: 2,
+    content() {
+        trigger.num++;
+    },
+    group: ["无前无双_sha","无前无双_juedou"],
+    subSkill: {
+        "sha": {
+            audio:"ext:错乱时空/音频:1",
+            sourceSkill: "无前无双",
+            sub: true,
+            trigger: {
+                player: "useCardToPlayered",
+            },
+            forced: true,
+            filter(event, player) {
+              return event.card.name === "sha" && !event.getParent()?.directHit.includes(event.target);
+            },
+            logTarget: "target",
+            async content(event, trigger, player) {
+              const id = trigger.target.playerid;
+              const map = trigger.getParent()?.customArgs;
+              if (id != null) {
+                if (!map[id]) {
+                  map[id] = {};
+                }
+                if (typeof map[id].shanRequired == "number") {
+                  map[id].shanRequired++;
+                } else {
+                  map[id].shanRequired = 2;
+                }
+              }
+            },
+            ai: {
+                "directHit_ai": true,
+                skillTagFilter(player, tag, arg) {
+                    if (arg.card.name !== "sha" || arg.target.countCards("h", "shan") > 1) {
+                      return false;
+                    }
+                  },
+            },
+            "_priority": 0,
+        },
+        "juedou": {
+            audio:"ext:错乱时空/音频:1",
+            sourceSkill: "无前无双",
+            sub: true,
+            trigger: {
+                player: "useCardToPlayered",
+                target: "useCardToTargeted",
+            },
+            forced: true,
+            logTarget(trigger, player) {
+              return player === trigger.player ? trigger.target : trigger.player;
+            },
+            filter(event, player) {
+              return event.card.name === "juedou";
+            },
+            async content(event, trigger, player) {
+              const id = (player === trigger.player ? trigger.target : trigger.player)["playerid"];
+              const idt = trigger.target.playerid;
+              const map = trigger.getParent()?.customArgs;
+              if (id != null && idt != null) {
+                if (!map[idt]) {
+                  map[idt] = {};
+                }
+                if (!map[idt].shaReq) {
+                  map[idt].shaReq = {};
+                }
+                if (!map[idt].shaReq[id]) {
+                  map[idt].shaReq[id] = 1;
+                }
+                map[idt].shaReq[id]++;
+              }
+            },
+            ai: {
+                "directHit_ai": true,
+                skillTagFilter(player, tag, arg) {
+                    if (arg.card.name !== "juedou" || Math.floor(arg.target.countCards("h", "sha") / 2) > player.countCards("h", "sha")) {
+                      return false;
+                    }
+                  },
+            },
+        },
+    },
+},
+            "无前无谋":{
+                audio:"ext:错乱时空/音频:1",
+                mod:{
+                    attackFrom:function (from,to,current){
+                     return current-4;
+        },
+                    globalTo: function (from, to, distance) {
+            return distance+1;
+            },
+                    globalFrom:function (from,to,distance){
+             return distance-2;
+        },
+                   maxHandcard:function (player,num){
+             return num+Math.ceil(player.maxHp-player.hp);
+                  },
+                  targetEnabled:function(card, player, target) {
+            if (get.subtypes(card)?.includes("equip1")||get.subtypes(card)?.includes("equip4")||get.subtypes(card)?.includes("equip3")) {
+                return false;
+            }
+        },
+                },
+               init:function(player, skill) {
+        player.addExtraEquip("无谋", "无双方天戟", true, player => lib.card.无双方天戟);
+        player.addExtraEquip("无谋", "嘶风赤兔马", false, player => lib.card.嘶风赤兔马);
+    },
+    onremove:function(player, skill) {
+        player.removeExtraEquip("无谋");
+    },
+               trigger:{
+                   player:"useCard",
+               },
+               forced:true,
+               filter:function(event,player){
+                   return event.card.name!="juedou"&&(get.type(event.card)=="delay"||get.type(event.card)=="trick")/*||get.type(event.card)=="basic"*/;
+               },
+               content:function(){
+                   //if(get.type(trigger.card)=="basic")player.draw();
+                   if(get.type(trigger.card)=="trick"||get.type(trigger.card)=="delay"){
+                   player.loseHp();
+                   player.chooseToDiscard(2,"he",true);
+                   }
+               },
+               group:["无前无谋_eq","无双方天戟","嘶风赤兔马"],
+               subSkill:{
+                  eq:{
+                      trigger: {
+                player: "equipBefore",
+            },
+            filter:function(event, player) {
+                return get.subtypes(event.card)?.includes("equip1")||get.subtypes(event.card)?.includes("equip4")||get.subtypes(event.card)?.includes("equip3");
+            },
+                   async content(event, trigger, player) {
+                trigger.cancel();
+                if (trigger.cards?.length) {
+                    const map = new Map(),
+                        targets = [];
+                    for (const card of trigger.cards) {
+                        const owner = get.owner(card);
+                        if (owner) {
+                            targets.add(owner);
+                            map.set(owner, (map.get(owner) ?? []).concat([card]));
+                        }
+                    }
+                    if (targets.length) {
+                        await game
+                            .loseAsync({
+                                map: map,
+                                targets: targets,
+                                cards: trigger.cards,
+                            })
+                            .setContent(async (event, trigger, player) => {
+                                const { map, targets, cards } = event;
+                                for (const target of targets) {
+                                    const lose = map.get(target);
+                                    const next = target.lose(lose, ui.discardPile);
+                                    next.getlx = false;
+                                    await next;
+                                }
+                                game.log(cards, "进入了弃牌堆");
+                            });
+                    }
+                    }
+                   },
+                   sub:true,
+                   sourceSkill:"无前无谋",
+                },
+               }
+            },
+            "无前神愤": {
+            audio:"ext:错乱时空/音频:1",
+    enable: "phaseUse",
+    usable: 1,
+    filter: function (event, player) {
+        return player.countCards("he") >= 4;
+    },
+    filterCard: function (card, player) {
+        var suit = get.suit(card, player);
+        var type = get.type(card);
+        if (!["heart", "diamond", "club", "spade"].includes(suit)) return false;
+        if (!["basic", "equip", "trick", "delay"].includes(type)) return false;
+        if(!ui.selected.cards.length)return true;
+        if (ui.selected.cards.some(function (c) {
+            return get.suit(c, player) == suit;
+        })) return false;
+        if (ui.selected.cards.some(function (c) {
+            return get.type(c) == type;
+        })) return false;
+        return true;
+    },
+    selectCard: 4,
+    complexCard: true,
+    complexSelect: true,
+    content: function () {
+        "step 0";
+        player.discard(cards);
+
+        "step 1";
+        player.loseHp(2);
+
+        "step 2";
+        player.turnOver();
+
+        "step 3";
+        var targets = game.filterPlayer(function (current) {
+            return current != player;
+        }).sortBySeat();
+        event.targets2 = targets;
+        targets.forEach(function (current) {
+            var cards2 = current.getCards("hej");
+            if (cards2.length) {
+                current.discard(cards2);
+            }
+        });
+
+        "step 4";
+        event.targets2.forEach(function (current) {
+            current.damage(3, player);
+        });
+    },
+    ai: {
+        order: 1,
+        result: {
+            player: function (player) {
+                return -3;
+            },
+        },
+        threaten: 3,
+    },
+},
+            "无双方天戟":{
+    mod: {
+        selectTarget(card, player, range) {
+          if (card.name !== "sha") {
+            return;
+          }
+          if (range[1] === -1) {
+            return;
+          }
+          const cards = player.getCards("h");
+          if (!cards.length) {
+            return;
+          }
+          if (cards.every((card2) => ui.selected.cards.includes(card2)) && ui.selected.cards.length === cards.length) {
+            range[1] += 2;
+          }
+        },
+    },
+    equipSkill: true,
+    ai: {
+      unequip:true,
+    },
+},
+            "嘶风赤兔马":{
+           trigger:{
+              player:"shaBegin",
+           },
+           forced:true,
+           filter:function(event,player){
+               if(get.color(event.card)=="red"||!event.card.isCard || !event.cards)return player.countUsed('sha',true)==1;
+           },
+           content:function(){
+              if(get.color(trigger.card)=="red")trigger.baseDamage++;
+              if(!trigger.card.isCard || !trigger.cards)trigger.directHit=true;
+           },
+            equipSkill: true,
+            },
+        "书刀": {
+  enable: "phaseUse",
+  usable(skill, player) {
+    return game.roundNumber;
+  },
+  filter: function () {
+    return true;
+  },
+  async content(event, trigger, player) {
+    if (!player.storage.书刀_used_names) player.storage.书刀_used_names = [];
+    if (!player.storage.见闻_records) player.storage.见闻_records = [];
+
+    let list = [];
+    for (let i = 0; i < lib.inpile.length; i++) {
+      let name = lib.inpile[i];
+      if (!name) continue;
+      
+      let type = get.type(name);
+      if (type === "basic") list.push(["基本", "", name]);
+      else if (type === "trick") list.push(["锦囊", "", name]);
+      else if (type === "equip") list.push(["装备", "", name]);
+    }
+
+    list = list.filter(function(item) {
+      return !player.storage.书刀_used_names.includes(item[2]);
+    });
+
+    if (!list.length) {
+      player.popup("所有牌名均已选择过");
+      return;
+    }
+
+    const { result: { links } } = await player.chooseButton([
+      "###书刀###选择一种本局游戏未选择过的牌名称之为“谶”", 
+      [list, "vcard"]
+    ], true);
+
+    if (!links || !links.length) return;
+    const chosenName = links[0][2];
+      
+    player.storage.书刀_used_names.push(chosenName);
+
+    const { control: attr } = await player
+      .chooseControl(["销毁", "创造"])
+      .set("prompt", "为“谶”选择一种属性")
+      .forResult();
+    const typeStr = attr === "销毁" ? "destroy" : "create";
+    const targetResult = await player.chooseTarget("选择一名角色获得“谶”", function(card, player, target) {
+      return !target.hasSkill("书刀_used");
+    }).forResult();
+    
+    if (!targetResult.bool) return;
+    const target = targetResult.targets[0];
+
+    target.addTempSkill("书刀_used", "phaseAfter");
+
+    target.addSkill("谶");
+    if (!target.storage.谶) target.storage.谶 = [];
+    target.storage.谶.push({
+      name: chosenName,
+      type: typeStr,
+      countUse: 0,
+      countTarget: 0,
+    });
+    target.markSkill("谶");
+    
+    if (typeStr === "destroy") {
+      let badCards = target.getCards("hej").filter(c => c.name === chosenName);
+      if (badCards.length > 0) {
+        await target.lose(badCards, ui.special);
+        game.log(target, "因获得【谶】销毁了区域内的", badCards);
+      }
+    }
+  },
+  subSkill: {
+    used: {
+      charlotte: true,
+      sub: true,
+    }
+  }
+},
+      "谶": {
+        charlotte: true, 
+        marktext: "谶",
+        group: ["谶_destroy", "谶_destroy_gain", "谶_create"],
+        intro: {
+          content: function (storage) {
+            if (!storage || !storage.length) return "";
+            let str = "";
+            for (let data of storage) {
+              if (data.name) {
+                str += `【谶】${get.translation(data.name)}（${data.type === 'destroy' ? '销毁' : '创造'}）<br>`;
+              }
+              else if (data.type === "skill") str += `【谶】技能：${get.translation(data.skill)}<br>`;
+              else if (data.type === "hp") str += `【谶】体力上限<br>`;
+            }
+            return str;
+          },
+        },
+        trigger: { player: "phaseBegin" },
+        forced: true,
+        async content(event, trigger, player) {
+          let dataArr = player.storage.谶;
+          if (!dataArr || !dataArr.length) return;
+
+          let createLoop = true;
+          while (createLoop) {
+            let createArr = dataArr.filter(d => d.type === "create");
+            if (createArr.length === 0 || player.maxHp <= 0) break;
+
+            let choices = [];
+            let choiceList = [];
+            for (let i = 0; i < createArr.length; i++) {
+              choices.push(`选项${i + 1}`);
+              choiceList.push(`将【${get.translation(createArr[i].name)}】谶与你的一点体力上限交换`);
+            }
+            
+            const { control } = await player
+              .chooseControl(choices, "cancel2")
+              .set("choiceList", choiceList)
+              .set("prompt", "是否发动【谶】？请选择创造谶与体力上限交换")
+              .forResult();
+              
+            if (control === "cancel2") {
+              createLoop = false; 
+            } else {
+              let idx = choices.indexOf(control);
+              let targetData = createArr[idx];
+              let origIdx = dataArr.indexOf(targetData);
+              
+              await player.loseMaxHp();
+
+              let newCard = game.createCard(targetData.name);
+              await player.gain(newCard, "gain2");
+              game.log(player, "因【谶】交换获得了", newCard);
+
+              dataArr[origIdx] = { type: "hp" };
+              player.markSkill("谶");
+              player.syncStorage("谶");
+            }
+          }
+
+          let destroyLoop = true;
+          while (destroyLoop) {
+            let destroyArr = dataArr.filter(d => d.type === "destroy");
+            let validSkills = player.getSkills(true, false).filter(s => !lib.skill[s].charlotte);
+            if (destroyArr.length === 0 || validSkills.length === 0) break;
+
+            let choices = [];
+            let choiceList = [];
+            for (let i = 0; i < destroyArr.length; i++) {
+              choices.push(`选项${i + 1}`);
+              choiceList.push(`将【${get.translation(destroyArr[i].name)}】谶与你的一项技能交换`);
+            }
+
+            const { control } = await player
+              .chooseControl(choices, "cancel2")
+              .set("choiceList", choiceList)
+              .set("prompt", "是否发动【谶】？请选择销毁谶与技能交换")
+              .forResult();
+
+            if (control === "cancel2") {
+              destroyLoop = false; 
+            } else {
+              let idx = choices.indexOf(control);
+              let targetData = destroyArr[idx];
+              let origIdx = dataArr.indexOf(targetData);
+              
+              const { control: lostSkill } = await player
+                .chooseControl(validSkills)
+                .set("prompt", "选择失去一个技能")
+                .forResult();
+              player.removeSkill(lostSkill);
+              dataArr[origIdx] = { type: "skill", skill: lostSkill };
+              await game.delay(1);
+              let newCard = game.createCard(targetData.name);
+              await player.gain(newCard, "gain2");
+              game.log(player, "因【谶】交换获得了", newCard);
+              player.addSkill("谶_debt");
+              player.markSkill("谶");
+              player.syncStorage("谶");
+            }
+          }
+        },
+        
+        subSkill: {
+          destroy_gain: {
+            trigger: { player: "gainBegin" },
+            forced: true,
+            direct:true,
+            filter: function (event, player) {
+              let dataArr = player.storage.谶;
+              if (!dataArr) return false;
+              let destroyNames = dataArr.filter(d => d.type === "destroy" && d.name).map(d => d.name);
+              if (!destroyNames.length) return false;
+              let cards = event.getg ? event.getg(player) : event.cards;
+              return cards && cards.some(c => destroyNames.includes(c.name));
+            },
+            async content(event, trigger, player) {
+              let dataArr = player.storage.谶;
+              let destroyNames = dataArr.filter(d => d.type === "destroy" && d.name).map(d => d.name);
+              
+              let cards = trigger.getg ? trigger.getg(player) : trigger.cards;
+              let badCards = cards.filter(c => destroyNames.includes(c.name));
+              let goodCards = cards.filter(c => !destroyNames.includes(c.name));
+              
+              if (badCards.length === 0) return;
+              
+              trigger.cancel();
+              game.cardsGotoSpecial(badCards);
+              
+              if (goodCards.length > 0) {
+                await player.gain(goodCards, "gain2");
+              }
+              
+              let pool = lib.inpile.filter(n => !destroyNames.includes(n));
+              let newCards = [];
+              for (let i = 0; i < badCards.length; i++) {
+                let randName = pool[Math.floor(Math.random() * pool.length)];
+                newCards.push(game.createCard(randName));
+              }
+              if (newCards.length > 0) {
+                await player.gain(newCards, "gain2");
+                game.log(player, "因【谶】销毁了", badCards, "并从游戏外获得了其他牌名的牌", newCards);
+              }
+            },
+          },
+          destroy: {
+            trigger: {
+              player: ["gainAfter", "phaseBegin", "useCard", "respond"],
+              target: "useCardToTargeted",
+            },
+            direct:true,
+            forced: true,
+            filter: function (event, player) {
+              let dataArr = player.storage.谶;
+              if (!dataArr || !dataArr.some(d => d.type === "destroy" && d.name)) return false;
+              
+              let destroyNames = dataArr.filter(d => d.type === "destroy" && d.name).map(d => d.name);
+
+              if (event.name === "useCard" || event.name === "respond") {
+                let isVirtual = (!event.card.isCard || !event.cards || !event.cards.length);
+                if (isVirtual && destroyNames.includes(get.name(event.card))) return true;
+                return destroyNames.includes(get.name(event.card));
+              }
+              if (event.name === "useCardToTargeted") {
+                if (event.player !== player) {
+                  return destroyNames.includes(get.name(event.card));
+                }
+                return false;
+              }
+              return true;
+            },
+            async content(event, trigger, player) {
+              let dataArr = player.storage.谶;
+              let destroyNames = dataArr.filter(d => d.type === "destroy" && d.name).map(d => d.name);
+
+              if (trigger.name === "gain" || trigger.name === "phase") {
+                let badCards = player.getCards("hej").filter(c => destroyNames.includes(c.name));
+                if (badCards.length > 0) {
+                  await player.lose(badCards, ui.special);
+                  game.log(player, "因【谶】销毁了区域内的", badCards);
+                }
+              } 
+              else if (trigger.name === "useCard" || trigger.name === "respond") {
+                trigger.cancel();
+                game.log(player, "因【谶·销毁】无效了自己使用/打出的", trigger.card);
+              }
+              else if (trigger.name === "useCardToTargeted") {
+                trigger.targets.remove(trigger.target);
+                trigger.cancel();
+
+                let matchName = get.name(trigger.card);
+                let matchIdx = dataArr.findIndex(d => d.type === "destroy" && d.name === matchName);
+                if (matchIdx >= 0) {
+                  dataArr.splice(matchIdx, 1);
+                  if (!dataArr.length) {
+                    player.removeSkill("谶");
+                    delete player.storage.谶;
+                    player.unmarkSkill("谶");
+                  } else {
+                    player.markSkill("谶");
+                  }
+                }
+              }
+            },
+          },
+          create: {
+            direct:true,
+            enable: ["chooseToUse", "chooseToRespond"],
+            filter(event, player) {
+              let dataArr = player.storage.谶;
+              if (!dataArr || !dataArr.length) return false;
+              let createArr = dataArr.filter(d => d.type === "create" && d.name);
+              if (!createArr.length) return false;
+              if (!player.countCards("h")) return false;
+              
+              return createArr.some(d => {
+                const vcard = get.autoViewAs({ name: d.name }, ["unsure"]);
+                return event.filterCard(vcard, player, event);
+              });
+            },
+            chooseButton: {
+              dialog(event, player) {
+                let dataArr = player.storage.谶;
+                let createArr = dataArr.filter(d => d.type === "create" && d.name);
+                let list = [];
+                for (let d of createArr) {
+                  list.push([get.type(d.name), "", d.name]);
+                }
+                list = list.filter((item, index, self) => self.findIndex(t => t[2] === item[2]) === index);
+                
+                const dialog = ui.create.dialog("谶·创造", [list, "vcard"]);
+                dialog.direct = true;
+                return dialog;
+              },
+              check(button) {
+                const player = get.player();
+                const card = get.autoViewAs({ name: button.link[2] }, "unsure");
+                return player.getUseValue(card);
+              },
+              backup(links) {
+                return {
+                  viewAs: { name: links[0][2] },
+                  filterCard: true,
+                  selectCard: 1,
+                  position: "h",
+                  check(card) { return 10 - get.value(card); },
+                };
+              },
+              prompt(links) {
+                return "将一张手牌当作【" + get.translation(links[0][2]) + "】使用或打出";
+              },
+            },
+            mod: {
+              cardEnabled(card, player) {
+                let dataArr = player.storage.谶;
+                if (!dataArr || !dataArr.some(d => d.type === "create")) return;
+                
+                let createNames = dataArr.filter(d => d.type === "create" && d.name).map(d => d.name);
+                if (createNames.includes(get.name(card))) return;
+                
+                const hs = player.getCards("h");
+                if (hs.includes(card)) return false;
+                if ("cards" in card && Array.isArray(card.cards) && card.cards.some(c => hs.includes(c))) return false;
+              },
+              cardRespondable(card, player) {
+                let dataArr = player.storage.谶;
+                if (!dataArr || !dataArr.some(d => d.type === "create")) return;
+                
+                let createNames = dataArr.filter(d => d.type === "create" && d.name).map(d => d.name);
+                if (createNames.includes(get.name(card))) return;
+                
+                const hs = player.getCards("h");
+                if (hs.includes(card)) return false;
+                if ("cards" in card && Array.isArray(card.cards) && card.cards.some(c => hs.includes(c))) return false;
+              },
+              cardSavable(card, player) {
+                let dataArr = player.storage.谶;
+                if (!dataArr || !dataArr.some(d => d.type === "create")) return;
+                
+                let createNames = dataArr.filter(d => d.type === "create" && d.name).map(d => d.name);
+                if (createNames.includes(get.name(card))) return;
+                
+                const hs = player.getCards("h");
+                if (hs.includes(card)) return false;
+                if ("cards" in card && Array.isArray(card.cards) && card.cards.some(c => hs.includes(c))) return false;
+              },
+            },
+            trigger: {
+              player: "useCard",
+              target: "useCardToTargeted",
+            },
+            forced: true,
+            filter: function (event, player) {
+              let dataArr = player.storage.谶;
+              return dataArr && dataArr.some(d => d.type === "create" && d.name);
+            },
+            async content(event, trigger, player) {
+              let dataArr = player.storage.谶;
+              let changed = false;
+              
+              if (trigger.name === "useCardToTargeted" && trigger.player !== player) {
+                let d = dataArr.find(d => d.type === "create" && d.name);
+                if (d) {
+                  if (trigger.card.name !== d.name) {
+                    try {
+                      trigger.card.name = d.name;
+                    } catch (e) {}
+                  }
+                  d.countTarget++;
+                  if (d.countTarget >= 2) {
+                    let idx = dataArr.indexOf(d);
+                    if (idx >= 0) dataArr.splice(idx, 1);
+                    changed = true;
+                  }
+                }
+              }
+              
+              if (trigger.name === "useCard" && trigger.player === player) {
+                for (let i = dataArr.length - 1; i >= 0; i--) {
+                  let d = dataArr[i];
+                  if (d.type === "create") {
+                    d.countUse++;
+                    if (d.countUse >= 2) {
+                      dataArr.splice(i, 1);
+                      changed = true;
+                    }
+                  }
+                }
+              }
+              
+              if (changed) {
+                if (!dataArr.length) {
+                  player.removeSkill("谶");
+                  delete player.storage.谶;
+                  player.unmarkSkill("谶");
+                } else {
+                  player.markSkill("谶");
+                }
+              }
+            },
+          },
+          debt: {
+            charlotte: true,
+            forced: true,
+            trigger: { player: "phaseBefore" },
+            async content(event, trigger, player) {
+              let list = [];
+              let skills = player.getSkills(true, false);
+              for (let i = 0; i < skills.length; i++) {
+                if (!lib.skill[skills[i]].charlotte) list.push(skills[i]);
+              }
+              if (!list.length) {
+                return;
+              }
+              
+              const { control: chosenSkill } = await player
+                .chooseControl(list)
+                .set("prompt", "选择必须置于武将牌上称之为“谶”的技能")
+                .forResult();
+              player.removeSkill(chosenSkill);
+              
+              if (!player.storage.谶) player.storage.谶 = [];
+              
+              let exists = player.storage.谶.some(d => d.type === "skill" && d.skill === chosenSkill);
+              if (!exists) {
+                player.storage.谶.push({ type: "skill", skill: chosenSkill });
+              }
+              
+              player.addSkill("谶");
+              player.markSkill("谶");
+            },
+          },
+        },
+      },
+      "见闻": {
+  locked: true,
+  trigger: { player: "phaseBegin" },
+  forced: true,
+  async content(event, trigger, player) {
+    if (!player.storage.书刀_used_names) player.storage.书刀_used_names = [];
+    if (!player.storage.见闻_records) player.storage.见闻_records = [];
+
+    let toRemove = [];
+    game.players.forEach((p) => {
+      if (p.storage.谶 && p.storage.谶.length) toRemove.push({ player: p, dataArr: p.storage.谶 });
+    });
+
+    for (let item of toRemove) {
+      let p = item.player;
+      let dataArr = item.dataArr;
+      
+      p.removeSkill("谶"); 
+      delete p.storage.谶;
+      p.unmarkSkill("谶");
+      
+      for (let data of dataArr) {
+        if (data.type === "destroy" || data.type === "create") {
+          if (!data.name) continue;
+          let idx = player.storage.书刀_used_names.indexOf(data.name);
+          if (idx >= 0) player.storage.书刀_used_names.splice(idx, 1);
+          
+          if (data.type === "destroy") {
+            if (!player.storage.见闻_records.includes(data.name)) {
+              player.storage.见闻_records.push(data.name);
+            }
+
+            let allBadCards = [];
+            for (let pl of game.players) {
+              let pCards = pl.getCards("hej").filter(c => c.name === data.name);
+              if (pCards.length) {
+                allBadCards.addArray(pCards);
+                await pl.lose(pCards, ui.special);
+              }
+            }
+            Array.from(ui.discardPile.childNodes).forEach((c) => {
+              if (c.name === data.name) allBadCards.push(c);
+            });
+            Array.from(ui.cardPile.childNodes).forEach((c) => {
+              if (c.name === data.name) allBadCards.push(c);
+            });
+            
+            if (allBadCards.length) {
+              game.cardsGotoSpecial(allBadCards);
+              game.log("#y销毁了", allBadCards.length, "张", "#g【" + get.translation(data.name) + "】");
+            }
+          } 
+          else if (data.type === "create") {
+            for (let i = 0; i < 10; i++) {
+              let newCard = game.createCard(data.name);
+              ui.cardPile.appendChild(newCard);
+            }
+            game.log("#y创造了10张", "#g【" + get.translation(data.name) + "】", "加入牌堆");
+          }
+        } 
+        else if (data.type === "skill") {
+          player.addSkill(data.skill);
+          player.logSkill("见闻");
+          game.log(player, "获得了技能", "#g【" + get.translation(data.skill) + "】");
+        } 
+        else if (data.type === "hp") {
+          await player.gainMaxHp(1);
+          player.logSkill("见闻");
+          game.log(player, "恢复了1点体力上限");
+        }
+      }
+    }
+  },
+},
+      "撰史": {
+        enable: ["chooseToUse", "chooseToRespond"],
+        usable(skill, player) {
+          if (!player.storage.见闻_records) return 0;
+          return player.storage.见闻_records.length;
+        },
+        hiddenCard: function (player, name) {
+          if (!player.storage.见闻_records) return false;
+          if (!player.storage.见闻_records.includes(name)) return false;
+          return player.countCards("hs") > 0;
+        },
+        filter: function (event, player) {
+          if (!player.storage.见闻_records || !player.storage.见闻_records.length) return false;
+          return player.countCards("hs") > 0;
+        },
+        chooseButton: {
+          dialog: function (event, player) {
+            const records = player.storage.见闻_records || [];
+            const list = [];
+            for (let name of records) {
+              if (_status.event.filterCard({ name: name }, player, _status.event)) {
+                list.push([get.type(name), "", name]);
+              }
+            }
+            return ui.create.dialog("撰史", [list, "vcard"]);
+          },
+          filter: function (button, player) {
+            const evt = _status.event.getParent();
+            return evt.filterCard({ name: button.link[2] }, player, evt);
+          },
+          check: function (button) {
+            const player = _status.event.player;
+            if (player.countCards("hs", button.link[2]) > 0) return 0;
+            const effect = player.getUseValue(button.link[2]);
+            if (effect > 0) return effect;
+            return 0;
+          },
+          backup: function (links, player) {
+            return {
+              filterCard: function (card) {
+                return get.position(card, true) === "h";
+              },
+              selectCard: function () {
+                let num = 0;
+                if (ui.selected.cards) {
+                  for (let a of ui.selected.cards) {
+                    num += get.translation(a.name).length;
+                  }
+                }
+                const need = get.translation(links[0][2]).length;
+                if (num < need) return 999;
+                return [1, Infinity];
+              },
+              complexCard: true,
+              popname: true,
+              check: function (card) {
+                return 6 - get.value(card);
+              },
+              position: "hs",
+              viewAs: { name: links[0][2], nature: links[0][3] },
+            };
+          },
+          prompt: function (links, player) {
+            return "将任意张字数之和不小于" + get.translation(links[0][2]).length + "的牌当【" + get.translation(links[0][2]) + "】使用或打出";
+          },
+        },
+        ai: {
+          order: 8,
+          result: { player: 1 },
+          threaten: 1.9,
+        },
+      },
+      "新雷吼炮": {
+        nobracket:true,
+        trigger: { player: "phaseUseBegin" },
+        filter: function (event, player) {
+          return player.countCards("h", function (card) {
+            return get.tag(card, "thunderDamage");
+          }) > 0;
+        },
+        async content(event, trigger, player) {
+          const discard = await player
+            .chooseCard("h", "雷吼炮：弃置一张带有雷电伤害的牌", function (card) {
+              return get.tag(card, "thunderDamage");
+            })
+            .forResult();
+          if (!discard.bool) return;
+          
+          await player.discard(discard.cards);
+
+          const targetResult = await player
+            .chooseTarget("雷吼炮：对一名其他角色造成1点雷电伤害", function (card, player, target) {
+              return target !== player;
+            })
+            .forResult();
+          
+          if (targetResult.bool) {
+            const target = targetResult.targets[0];
+            await target.damage("thunder", 1, player);
+            
+            target.cl_mabi(2,player);
+            trigger.cancel(); 
+            player.skip("phaseDiscard"); 
+            player.logSkill("新雷吼炮", target);
+          }
+        },
+      },
+      "新镜花水月": {
+        nobracket:true,
+        init: function (player) {
+          player.storage.新镜花水月_cd = 0;
+          player.storage.新镜花水月_active = false;
+          player.storage.新镜花水月_damaged = false;
+        },
+        trigger: {
+          global: "phaseBefore",
+        },
+        silent: true,
+        forced:false,
+        prompt: function (event, player) {
+          return get.translation(event.player) + "的回合即将开始，是否发动【镜花水月】？";
+        },
+        filter: function (event, player) {
+          return player.storage.新镜花水月_cd <= 0&&event.player!=player;
+        },
+        async content(event, trigger, player) {
+          player.storage.新镜花水月_active = true;
+          player.storage.新镜花水月_damaged = false;
+        },
+        group: ["新镜花水月_round", "新镜花水月_damage", "新镜花水月_end"],
+        subSkill: {
+          round: {
+            trigger: { global: "roundStart" },
+            forced: true,
+            silent: true,
+            filter: function (event, player) {
+              return player.storage.新镜花水月_cd > 0;
+            },
+            content: function () {
+              player.storage.新镜花水月_cd--;
+            },
+          },
+          damage: {
+            trigger: { player: "damageBegin" },
+            forced: true,
+            silent: true,
+            filter: function (event, player) {
+              return player.storage.新镜花水月_active;
+            },
+            async content(event, trigger, player) {
+              trigger.cancel(); 
+              player.storage.新镜花水月_damaged = true;
+              player.storage.新镜花水月_active = false;
+              player.storage.新镜花水月_cd = 0; 
+              if(_status.event.player==trigger.source){
+               var evt = _status.event;
+            for (var i = 0; i < 10; i++) {
+                if (evt && evt.getParent) evt = evt.getParent();
+                if (evt.name == 'phaseUse') {
+                    evt.skipped = true;
+                    break;
+                };
+             };
+            }
+              while(_status.event.name!='phase'){
+            _status.event=_status.event.parent;
+        };
+        _status.paused=false;
+        _status.event.player=player;
+        _status.event.step=0;
+            },
+          },
+          end: {
+            trigger: { global: "phaseEnd" },
+            forced: true,
+            silent: true,
+            filter: function (event, player) {
+              return player.storage.新镜花水月_active;
+            },
+            async content(event, trigger, player) {
+              if (!player.storage.新镜花水月_damaged) {
+                await player.discard(player.getCards("h"));
+                player.storage.新镜花水月_cd = 3; 
+              }
+              player.storage.新镜花水月_active = false;
+            },
+          },
+        },
+      },
+      "新黑棺封杀": {
+        nobracket: true,
+        mark: true,
+        chargeSkill: 4,
+        init: function (player) {
+          player.cl_initShunfa("新黑棺封杀");
+          player.addCharge(1); // 初始1蓄力点
+        },
+        clickableFilter: function (player) {
+          return player.countCharge() >= 4;
+        },
+        async doAction(player) {
+          player.removeCharge(4);
+          
+          const result = await player
+            .chooseTarget("黑棺封杀：选择一名其他角色", function (card, player, target) {
+              return target !== player;
+            })
+            .forResult();
+            
+          if (result.bool) {
+            const target = result.targets[0];
+            player.line(target);
+            player.logSkill("新黑棺封杀", target);
+            
+            target.cl_zhicai(player);
+            await target.damage(1, player);
+            if(_status.event.player==target){
+               var evt = _status.event;
+            for (var i = 0; i < 10; i++) {
+                if (evt && evt.getParent) evt = evt.getParent();
+                if (evt.name == 'phaseUse') {
+                    evt.skipped = true;
+                    break;
+                };
+             };
+            }
+          }
+        },
+        trigger: {
+          player: "damageAfter",
+          source: "damageAfter",
+        },
+        forced: true,
+        silent: true,
+        content: function () {
+          player.addCharge(1);
+        },
+      },
+      "新崩玉融合": {
+        nobracket:true,
+        enable: "phaseUse",
+        chargeSkill: 12,
+        filter: function (event, player) {
+          return player.countCharge() >= 12;
+        },
+        async content(event, trigger, player) {
+          player.removeCharge(12);
+          
+          const targets = game.players.filter((p) => p !== player);
+          for (let p of targets) {
+            await p.damage(1, player);
+          }
+          
+          if (!player.storage.新崩玉融合_count) player.storage.新崩玉融合_count = 0;
+          player.storage.新崩玉融合_count++;
+          
+          player.logSkill("新崩玉融合");
+          game.log(player, "发动了崩玉融合，全场受到伤害！第", player.storage.新崩玉融合_count, "次使用。");
+          
+          if (player.storage.新崩玉融合_count >= 3) {
+            game.log(player, "完成崩玉融合，变身为界蓝染惣右介！");
+            game.broadcastAll(function (player) {
+                player.reinit(player.name,'界蓝染惣右介');
+            }, player);
+          }
+        },
+        ai: {
+          order: 10,
+          result: { player: 2 },
+        },
+      },
+      pucci_miyu: {
+		mark: true,
+		marktext: "密",
+		nobracket:true,
+		intro: {
+			content(storage, player) {
+				return `当前有${storage}枚「密语」标记，获得第14枚时，升级为「新月」。`;
+			},
+		},
+		init(player) {
+			if (typeof player.storage.pucci_miyu !== "number") {
+				player.storage.pucci_miyu = 0;
+			}
+			if (!player.storage.pucci_form) {
+				if (player.hasSkill("pucci_heaven_time", null, null, false)) {
+					player.storage.pucci_form = "heaven";
+				} else if (player.hasSkill("pucci_crescent_gravity", null, null, false)) {
+					player.storage.pucci_form = "crescent";
+				} else {
+					player.storage.pucci_form = "baishe";
+				}
+			}
+		},
+		trigger: {
+			player: ["enterGame", "phaseZhunbeiBegin"],
+			global: "dying",
+		},
+		forced: true,
+		locked: true,
+		charlotte: true,
+		async content(event, trigger, player) {
+			// 游戏开始仍只获得1枚；自己的准备阶段开始、任意角色濒死各获得3枚。
+			const num = trigger.name === "enterGame" || event.triggername === "enterGame" ? 1 : 3;
+			player.addMark("pucci_miyu", num);
+			const form = player.storage.pucci_form || "baishe";
+			if (form === "baishe" && player.countMark("pucci_miyu") >= 14) {
+				game.broadcastAll(function (player) {
+                player.reinit(player.name,'pucci_enrico_crescent');
+            }, player);
+			}
+		},
+	},
+
+	pucci_canaveral: {
+		trigger: { player: "dying" },
+		forced: true,
+		locked: false,
+		juexingji: true,
+		skillAnimation: true,
+		animationColor: "gray",
+		nobracket:true,
+		filter(event, player) {
+			return (
+				player.hp <= 0 &&
+				!player.awakenedSkills.includes("pucci_canaveral") &&
+				game.roundNumber >= game.countPlayer() + 2
+			);
+		},
+		async content(event, trigger, player) {
+			player.awakenSkill(event.name);
+			await player.recoverTo(player.maxHp);
+			game.broadcastAll(function (player) {
+                player.reinit(player.name,'pucci_enrico_heaven');
+            }, player);
+		},
+	},
+
+	// ==================== 恩里克·普奇·白蛇 ====================
+	pucci_baishe_qudie: {
+		trigger: { source: "damageBegin2" },
+		filter(event, player) {
+			return event.player !== player && event.num > 0;
+		},
+		nobracket:true,
+		check(event, player) {
+			return get.attitude(player, event.player) < 0;
+		},
+		async cost(event, trigger, player) {
+			event.result = await player
+				.chooseBool(
+					get.prompt(event.skill, trigger.player),
+					"防止此伤害，然后令其所有非锁定技失效直到其下个弃牌阶段结束。"
+				)
+				.set("ai", () => get.attitude(player, trigger.player) < 0)
+				.forResult();
+		},
+		async content(event, trigger, player) {
+			const target = trigger.player;
+			trigger.cancel();
+			if (target.hasSkill("pucci_baishe_qudie_seal")) {
+				target.removeSkill("pucci_baishe_qudie_seal");
+			}
+			target.addTempSkill("pucci_baishe_qudie_seal", {player: ["phaseDiscardAfter", "phaseAfter"],});
+			game.log(target, "的非锁定技失效了");
+		},
+	},
+
+	pucci_baishe_qudie_seal: {
+		charlotte: true,
+		mark: true,
+		marktext: "封",
+		intro: {
+			content: "非锁定技失效，直到其下个弃牌阶段结束。",
+		},
+		nobracket:true,
+		onremove:function (player,skill){
+        player.removeSkillBlocker(skill);
+    },
+        charlotte:true,
+        skillBlocker:function (skill,player){
+        return !lib.skill[skill].charlotte&&!get.is.locked(skill,player);
+    },
+	},
+
+	pucci_baishe_quyi: {
+		trigger: { player: "damageEnd" },
+		filter(event, player) {
+			return event.source && event.source !== player && event.source.isIn() && event.source.countCards("h") > 0;
+		},
+		check(event, player) {
+			return get.attitude(player, event.source) < 0;
+		},
+		nobracket:true,
+		async cost(event, trigger, player) {
+			event.result = await player
+				.chooseBool(
+					get.prompt(event.skill, trigger.source),
+					"令伤害来源随机选择两张手牌，这些牌直到其下个弃牌阶段结束前不能使用或打出。"
+				)
+				.set("ai", () => get.attitude(player, trigger.source) < 0 && trigger.source.countCards("h") > 0)
+				.forResult();
+		},
+		async content(event, trigger, player) {
+			const source = trigger.source;
+			if (!source || !source.isIn()) {
+				return;
+			}
+			const cards = source.getCards("h").randomGets(Math.min(2, source.countCards("h")));
+			if (!cards.length) {
+				return;
+			}
+			if (!source.hasSkill("pucci_baishe_quyi_seal")) {
+				source.addTempSkill("pucci_baishe_quyi_seal", {player: ["phaseDiscardAfter", "phaseAfter"],});
+			}
+			source.addGaintag(cards, "pucci_baishe_quyi_seal");
+			game.log(source, "的", cards, "暂时无法使用或打出");
+		},
+	},
+
+	pucci_baishe_quyi_seal: {
+		charlotte: true,
+		popup: false,
+		nopop: true,
+		mark: true,
+		marktext: "忆",
+		intro: {
+			content: "这些牌不能使用或打出，直到其下个弃牌阶段结束。",
+		},
+		onremove(player, skill) {
+			game.broadcastAll(tag => {
+				const cards = [];
+				for (const current of game.players.concat(game.dead)) {
+					cards.push(...current.getCards("hejsx"));
+				}
+				for (const pile of [ui.cardPile, ui.discardPile]) {
+					if (pile) {
+						cards.push(...Array.from(pile.childNodes || pile));
+					}
+				}
+				for (const card of cards) {
+					if (card && typeof card.removeGaintag === "function") {
+						card.removeGaintag(tag);
+					}
+				}
+			}, skill);
+		},
+		mod: {
+			cardEnabled2(card,player) {
+				if (card.hasGaintag("pucci_baishe_qudie_seal")) {
+					return false;
+				}
+			},
+			cardRespondable(card) {
+				return lib.skill.pucci_baishe_quyi_seal.mod.cardEnabled.apply(this, arguments);
+			},
+			cardSavable(card) {
+				return lib.skill.pucci_baishe_quyi_seal.mod.cardEnabled.apply(this, arguments);
+			},
+		},
+	},
+
+	// ==================== 恩里克·普奇·新月 ====================
+	pucci_crescent_gravity: {
+		charlotte: true,
+		locked: true,
+		forced: true,
+		nobracket:true,
+		// 最后结算，保证把此前累计的距离修正整体反向。
+		priority: 1,
+		mod: {
+			globalTo(from, to, distance) {
+				if (from === to) {
+					return;
+				}
+				// 原始距离 + 修正量整体取反：base + n  →  base - n。
+				const base = get.distance(from, to, "raw");
+				return 2 * base - distance;
+			},
+		},
+	},
+	pucci_crescent_biaoji: {
+		forced: true,
+		locked: false,
+		nobracket:true,
+		trigger: { player: "useCardToPlayered" },
+		filter(event, player) {
+			return event.target && event.target !== player;
+		},
+		async content(event, trigger, player) {
+			const target = trigger.target;
+			if (!player.hasSkill("pucci_crescent_biaoji_self")) {
+				player.addSkill("pucci_crescent_biaoji_self");
+			}
+			if (!Array.isArray(player.storage["pucci_crescent_biaoji_self"])) {
+				player.storage["pucci_crescent_biaoji_self"] = [];
+			}
+			const list = player.storage["pucci_crescent_biaoji_self"];
+			const record = list.find(item => item.id === target.playerid);
+			if (record) {
+				record.round = game.roundNumber + 1;
+			} else {
+				list.push({ id: target.playerid, round: game.roundNumber + 1 });
+			}
+			player.markSkill("pucci_crescent_biaoji_self");
+
+			if (!target.hasSkill("pucci_crescent_biaoji_target")) {
+				target.addSkill("pucci_crescent_biaoji_target");
+			}
+		},
+	},
+
+	pucci_crescent_biaoji_self: {
+		charlotte: true,
+		mark: true,
+		marktext: "标",
+		nobracket:true,
+		intro: {
+			content: "你与被标记角色互相计算距离时，你-1，其+1，直到你的下轮弃牌阶段结束。",
+		},
+		trigger: {
+			player: ["phaseDiscardAfter", "phaseAfter"],
+		},
+		forced: true,
+		filter(event, player) {
+			return (player.storage["pucci_crescent_biaoji_self"] || []).some(item => item.round <= game.roundNumber);
+		},
+		async content(event, trigger, player) {
+			const list = player.storage["pucci_crescent_biaoji_self"] || [];
+			for (let i = list.length - 1; i >= 0; i--) {
+				if (list[i].round <= game.roundNumber) {
+					const target = game.players.concat(game.dead).find(current => current.playerid === list[i].id);
+					if (target?.hasSkill("pucci_crescent_biaoji_target")) {
+						target.removeSkill("pucci_crescent_biaoji_target");
+					}
+					list.splice(i, 1);
+				}
+			}
+			if (list.length) {
+				player.markSkill("pucci_crescent_biaoji_self");
+			} else {
+				player.removeSkill("pucci_crescent_biaoji_self");
+			}
+		},
+		onremove(player, skill) {
+			const list = player.storage[skill] || [];
+			for (const item of list) {
+				const target = game.players.concat(game.dead).find(current => current.playerid === item.id);
+				if (target?.hasSkill("pucci_crescent_biaoji_target")) {
+					target.removeSkill("pucci_crescent_biaoji_target");
+				}
+			}
+			player.storage[skill] = [];
+		},
+		priority:2,
+		mod: {
+			globalFrom(from, to, distance) {
+				if ((from.storage["pucci_crescent_biaoji_self"] || []).some(item => item.id === to.playerid)) {
+					return distance - 1;
+				}
+			},
+			globalTo(from, to, distance) {
+				if ((to.storage["pucci_crescent_biaoji_self"] || []).some(item => item.id === from.playerid)) {
+					return distance + 1;
+				}
+			},
+		},
+	},
+
+	pucci_crescent_biaoji_target: {
+		charlotte: true,
+		mark: true,
+		marktext: "标",
+		intro: {
+			content: "该角色计算与普奇的距离+1",
+		},
+	},
+
+	pucci_crescent_lache: {
+		forced: true,
+		locked: false,
+		nobracket:true,
+		trigger: { source: "damageEnd" },
+		filter(event, player) {
+			return event.player && event.player.isIn();
+		},
+		async content(event, trigger, player) {
+			const target = trigger.player;
+			target.addMark("pucci_gravity", 1);
+			if (target.countMark("pucci_gravity") >= 3) {
+				const num = target.countMark("pucci_gravity");
+				target.removeMark("pucci_gravity", num);
+				await target.turnOver();
+			}
+		},
+	},
+
+	pucci_gravity: {
+		charlotte: true,
+		mark: true,
+		marktext: "重",
+		intro: {
+			content: "当前有#枚「重力」标记。达到3枚时，移去所有「重力」标记并翻面。",
+		},
+	},
+
+	// ==================== 恩里克·普奇·天堂制造 ====================
+	pucci_heaven_time: {
+		charlotte: true,
+		locked: true,
+		forced: true,
+		nobracket:true,
+		trigger: { global: "phaseDiscardAfter" },
+		filter(event, player) {
+			return event.player !== player && player.isIn();
+		},
+		async content(event, trigger, player) {
+			const result = await player.judge().forResult();
+			if (result.color === "red") {
+				player.insertPhase();
+			}
+		},
+		group: ["pucci_heaven_time_skip"],
+	},
+
+	pucci_heaven_time_skip: {
+		sourceSkill: "pucci_heaven_time",
+		charlotte: true,
+		locked: true,
+		forced: true,
+		popup: false,
+		trigger: {
+			player: ["phaseJudgeBefore", "phaseDiscardBefore"],
+		},
+		nobracket:true,
+		async content(event, trigger, player) {
+			trigger.cancel();
+			game.log(player, "跳过了", event.triggername === "phaseJudgeBefore" ? "判定阶段" : "弃牌阶段");
+		},
+	},
+
+	// 默认未加入 heaven 形态，因此不会出现在武将技能栏中。
+	pucci_heaven_final: {
+		enable: "phaseUse",
+		limited: true,
+		skillAnimation: true,
+		animationColor: "purple",
+		filter(event, player) {
+			return (
+				!player.awakenedSkills.includes("pucci_heaven_final") &&
+				player.countMark("pucci_miyu") > 0 &&
+				game.hasPlayer(current => current !== player)
+			);
+		},
+		filterTarget(card, player, target) {
+			return target !== player;
+		},
+		selectTarget: 1,
+		nobracket:true,
+		async content(event, trigger, player) {
+			player.awakenSkill(event.name);
+			const target = event.targets[0];
+			const x = player.countMark("pucci_miyu");
+			player.removeMark("pucci_miyu", x);
+
+			// 无名杀通用取整规则：X/2 向下取整。
+			const times = Math.floor(x / 2);
+			for (let i = 0; i < times; i++) {
+				if (!target.isIn()) {
+					break;
+				}
+				const result = await target.judge().forResult();
+				if (result.color === "red") {
+					await target.loseHp();
+				} else if (result.color === "black" && target.countDiscardableCards(target, "he") > 0) {
+					await target.chooseToDiscard("he", true);
+				}
+			}
+			await player.turnOver();
+		},
+		ai: {
+			order: 10,
+			result: {
+				target(player, target) {
+					return -get.attitude(player, target);
+				},
+			},
+		},
+	},
+	"棋劫": {
+	audio:"ext:错乱时空/音频:1",
+    locked: true,
+    trigger: {
+        global: "gameDrawAfter",
+        player:"enterGame",
+    },
+    forced: true,
+    async content(event, trigger, player) {
+        for (let p of game.players) {
+            const { result: { cards } } = await p.chooseCard("h", "将一张黑色牌置于你的武将牌上称为“黑子”，否则将牌堆顶两张牌置于武将牌上为“黑子”").set("filterCard", function(card) {
+                return get.color(card) === "black";
+            });
+            
+            if (cards && cards.length) {
+                cards.forEach(c => {
+                    game.broadcastAll(function(card) {
+                        if (get.color(card) !== "black") {
+                            card.suit = ["club", "spade"].randomGet();
+                        }
+                    }, c);
+                });
+                p.addToExpansion(cards, 'giveAuto', player).gaintag.add('黑子');
+            } else {
+                let cards2 = get.cards(2);
+                cards2.forEach(c => {
+                    game.broadcastAll(function(card) {
+                        if (get.color(card) !== "black") {
+                            card.suit = ["club", "spade"].randomGet();
+                        }
+                    }, c);
+                });
+                p.addToExpansion(cards2, "draw").gaintag.add("黑子");
+            }
+            p.addSkill("对弈_mark", true);
+            p.markSkill("对弈_mark");
+        }
+    },
+    group: ["棋劫_wudi","棋劫_die", "棋劫_shadow_int", "棋劫_shadow_use", "棋劫_shadow_lose"],
+    subSkill: {
+   wudi: {
+    charlotte: true,
+    trigger: {
+        player: ["damageBefore", "loseHpBefore"]
+    },
+    forced: true,
+    filter: function (event, player) {
+        let totalBlack = 0;
+        let totalWhite = 0;
+        game.filterPlayer(p => {
+            totalBlack += p.getExpansions("黑子").length;
+            totalWhite += p.getExpansions("白子").length;
+        });
+        let diff = totalBlack - totalWhite;
+        let hasBlack = player.getExpansions("黑子").length > 0;
+        return diff >= 4 && hasBlack;
+    },
+    content: function () {
+        trigger.num = 0;
+    },
+    mod: {
+        targetEnabled: function (card, player, target, now) {
+            if (target != player) {
+                let totalBlack = 0;
+                let totalWhite = 0;
+                game.filterPlayer(p => {
+                    totalBlack += p.getExpansions("黑子").length;
+                    totalWhite += p.getExpansions("白子").length;
+                });
+                let diff = totalBlack - totalWhite;
+                let hasBlack = target.getExpansions("黑子").length > 0;
+                if (diff >= 4 && hasBlack) {
+                    return false;
+                }
+            }
+        },
+    },
+    ai: {
+        effect: {
+            target: function (card, player, target, current) {
+                let totalBlack = 0;
+                let totalWhite = 0;
+                game.filterPlayer(p => {
+                    totalBlack += p.getExpansions("黑子").length;
+                    totalWhite += p.getExpansions("白子").length;
+                });
+                let diff = totalBlack - totalWhite;
+                let hasBlack = target.getExpansions("黑子").length > 0;
+
+                if (diff >= 4 && hasBlack) {
+                    return "zeroplayertarget";
+                }
+                return;
+            },
+        },
+    },
+},
+        die: {
+            charlotte: true,
+            trigger: {
+                global: ["addToExpansionAfter", "loseAsyncAfter", "cardsDiscardAfter", "phaseUseBegin", "chooseToUseAfter", "chooseToRespondAfter"],
+            },
+            forced: true,
+            silent: true,
+            filter(event, player) {
+                if (game.phaseNumber === 0) return false;
+                let hasBlack = game.players.some(p => p.getExpansions("黑子").length > 0);
+                return !hasBlack;
+            },
+            async content(event, trigger, player) {
+                await player.die();
+            }
+        },
+        shadow_int: {
+            charlotte: true,
+            trigger: {
+                global: ["addToExpansionAfter", "loseAsyncAfter", "cardsDiscardAfter", "phaseUseBegin", "chooseToUseAfter", "chooseToRespondAfter"],
+            },
+            forced: true,
+            silent: true,
+            popup: false,
+            firstDo: true,
+            filter: function (event, player) {
+                if (!player.hasSkill("棋劫")) return false;
+                return game.hasPlayer(current => current.getExpansions("黑子").length > 0);
+            },
+            content: function () {
+                let realCards = [];
+                game.filterPlayer(target => realCards.addArray(target.getExpansions("黑子")));
+                let realIds = realCards.map(c => c.cardid);
+
+                let fakeCards = player.getCards("s", card => card.hasGaintag("棋劫_shadow_tag"));
+                let fakeIds = fakeCards.map(c => c._cardid);
+
+                let toRemove = fakeCards.filter(c => !realIds.includes(c._cardid));
+                if (toRemove.length) {
+                    toRemove.forEach(c => c.delete());
+                }
+
+                let toAdd = realCards.filter(c => !fakeIds.includes(c.cardid));
+                let cardsx = [];
+                toAdd.forEach(card => {
+                    let cardx = ui.create.card();
+                    cardx.init(get.cardInfo(card));
+                    cardx._cardid = card.cardid;
+                    
+                    let owner = get.owner(card);
+                    if (owner) {
+                        cardx.storage = cardx.storage || {};
+                        cardx.storage.shadow_owner = owner.playerid;
+                        
+                        let originalName = (cardx.node && cardx.node.name) ? cardx.node.name.innerHTML : get.translation(card.name);
+                        game.broadcastAll(function(cardx, ownerName, originalName) {
+                            if (cardx.node && cardx.node.name) {
+                                cardx.node.name.innerHTML = `<span style="font-size:12px;color:orange; line-height:14px;">[${ownerName}]</span><br>${originalName}`;
+                            }
+                        }, cardx, get.translation(owner.name), originalName);
+                    }
+                    cardsx.push(cardx);
+                });
+
+                if (cardsx.length) {
+                    player.directgains(cardsx, null, "棋劫_shadow_tag");
+                }
+
+                if (toRemove.length || cardsx.length) {
+                    player.update();
+                }
+            }
+        },
+        shadow_use: {
+            charlotte: true,
+            trigger: {
+                player: ["useCardBefore", "respondBefore"],
+            },
+            forced: true,
+            popup: false,
+            firstDo: true,
+            filter: function (event, player) {
+                let cards = player.getCards("s", card => card.hasGaintag("棋劫_shadow_tag") && card._cardid);
+                return event.cards && event.cards.some(card => cards.includes(card));
+            },
+            content: function () {
+                player.logSkill("棋劫");
+
+                let allBlackCards = [];
+                game.filterPlayer(target => {
+                    allBlackCards.addArray(target.getExpansions("黑子"));
+                });
+
+                let useFake = [];
+
+                for (let i = 0; i < trigger.cards.length; i++) {
+                    const card = trigger.cards[i];
+                    if (card.hasGaintag && card.hasGaintag("棋劫_shadow_tag")) {
+                        useFake.push(card);
+                        
+                        let cardx = allBlackCards.find(c => c.cardid == card._cardid);
+                        if (cardx) {
+                            const owner = get.owner(cardx);
+                            if (owner) {
+                                owner.lose(cardx, ui.special);
+                                owner.$throw(cardx);
+                            }
+                            let tempCard = game.createCard(cardx.name, cardx.suit, cardx.number, cardx.nature);
+                            trigger.cards[i] = tempCard;
+                            if (trigger.card.cards) trigger.card.cards[i] = tempCard;
+                        }
+                    }
+                }
+
+                if (useFake.length) {
+                    if (player.isOnline2()) {
+                        player.send(function (cards, player) {
+                            cards.forEach(i => i.delete());
+                            if (player == game.me) ui.updatehl();
+                        }, useFake, player);
+                    }
+                    useFake.forEach(i => i.delete());
+                    if (player == game.me) ui.updatehl();
+                }
+            }
+        },
+        shadow_lose: {
+            charlotte: true,
+            trigger: {
+                global: ["gainAfter", "equipAfter", "addJudgeAfter", "loseAsyncAfter", "addToExpansionAfter", "loseAfter", "hideShownCardsAfter"],
+            },
+            forced: true,
+            popup: false,
+            firstDo: true,
+            filter: function (event, player) {
+                let idList = player.getCards("s", card => card.hasGaintag("棋劫_shadow_tag")).map(i => i._cardid);
+                return event.cards && event.cards.some(card => idList.includes(card.cardid));
+            },
+            content: function () {
+                let idList = [];
+                game.filterPlayer(target => {
+                    idList.addArray(target.getExpansions("黑子").map(card => card.cardid));
+                });
+                let cards2 = player.getCards("s", card => card.hasGaintag("棋劫_shadow_tag") && !idList.includes(card._cardid));
+                if (player.isOnline2()) {
+                    player.send(function (cards, player) {
+                        cards.forEach(i => i.delete());
+                        if (player == game.me) ui.updatehl();
+                    }, cards2, player);
+                }
+                cards2.forEach(i => i.delete());
+                if (player == game.me) ui.updatehl();
+            }
+        },
+    }
+},
+      "对弈": {
+    audio:"ext:错乱时空/音频:4",
+    global: "对弈_pindian",
+    trigger: {
+        global: "phaseBegin",
+    },
+    forced: false,
+    prompt: function (event, player) {
+          return "是否对"+get.translation(event.player) + "发动【对弈】？";
+     },
+    async content(event, trigger, player) {
+        let target = trigger.player;
+        let hasRed = target.countCards("h", card => get.color(card) === "red") > 0;
+
+        let choice = "选项一";
+        if (hasRed) {
+            let res = await target.chooseControl("选项一", "选项二")
+                .set("prompt", "【对弈】：请选择一项")
+                .set("choiceList", [
+                    "将一张黑色牌置于你的武将牌上称为“黑子”，否则将牌堆顶两张牌置于武将牌上为“黑子”。",
+                    "流失一点体力并将一张红色牌置于一名角色的武将牌上为“白子”。"
+                ])
+                .forResult();
+            choice = res.control;
+        }
+
+        if (choice === "选项一") {
+            let res = await target.chooseCard("h", "将一张黑色牌置于你的武将牌上称为“黑子”，否则将牌堆顶两张牌置于武将牌上为“黑子”")
+                .set("filterCard", (card) => get.color(card) === "black")
+                .forResult();
+            let cards = res.cards;
+
+            if (cards && cards.length) {
+                cards.forEach(c => {
+                    game.broadcastAll(function(card) {
+                        if (get.color(card) !== "black") {
+                            card.suit = ["club", "spade"].randomGet();
+                        }
+                    }, c);
+                });
+                await target.addToExpansion(cards, target, "giveAuto").gaintag.add("黑子");
+            } else {
+                let cards2 = get.cards(2);
+                cards2.forEach(c => {
+                    game.broadcastAll(function(card) {
+                        if (get.color(card) !== "black") {
+                            card.suit = ["club", "spade"].randomGet();
+                        }
+                    }, c);
+                });
+                await target.addToExpansion(cards2, "draw").gaintag.add("黑子");
+            }
+        } else {
+            await target.loseHp();
+            if (target.isDead()) {
+                return;
+            }
+            let res = await target.chooseCard("h", "将一张红色牌置于一名角色的武将牌上称为“白子”")
+                .set("filterCard", (card) => get.color(card) === "red")
+                .forResult();
+            let cards = res.cards;
+            
+            if (cards && cards.length) {
+                let resTarget = await target.chooseTarget("选择一名角色置于其武将牌上称为“白子”并摸一张牌", true).forResult();
+                let targets = resTarget.targets;
+                let t2 = (targets && targets.length) ? targets[0] : target;
+                
+                cards.forEach(c => {
+                    game.broadcastAll(function(card) {
+                        if (get.color(card) !== "red") {
+                            card.suit = ["heart", "diamond"].randomGet();
+                        }
+                    }, c);
+                });
+                await t2.addToExpansion(cards, target, "giveAuto").gaintag.add("白子");
+                if(t2){
+                   target.draw();
+                }
+                t2.addSkill("对弈_mark", true);
+                t2.markSkill("对弈_mark");
+            }
+        }
+
+        target.addSkill("对弈_mark", true);
+        target.markSkill("对弈_mark");
+    },
+    subSkill: {
+        pindian: {
+            enable: "phaseUse",
+            usable: 1,
+            filter(event, player) {
+                return game.hasPlayer(target => target !== player && target.hasSkill("棋劫") && player.canCompare(target));
+            },
+            filterTarget(card, player, target) {
+                return target !== player && target.hasSkill("对弈") && player.canCompare(target);
+            },
+            prompt: "你可以拥有技能【对弈】的角色进行一次拼点",
+            async content(event, trigger, player) {
+                const target = event.target;
+                target.logSkill("对弈", player);
+                let resPindian = await player.chooseToCompare(target).forResult();
+                if (resPindian.winner) {
+                    let cards = [resPindian.player, resPindian.target].filterInD("d");
+                    if (cards.length < 2) {
+                        cards = [];
+                        if (resPindian.player_result && resPindian.player_result[0]) cards.push(resPindian.player_result[0]);
+                        if (resPindian.target_result && resPindian.target_result[0]) cards.push(resPindian.target_result[0]);
+                    }
+
+                    if (cards.length < 2) return;
+
+                    if (resPindian.winner === target) { 
+                        let maxCard = cards[0].number >= cards[1].number ? cards[0] : cards[1];
+                        game.broadcastAll(function(card) {
+                            if (get.color(card) !== "black") {
+                                card.suit = ["club", "spade"].randomGet();
+                            }
+                        }, maxCard);
+                        await player.addToExpansion(maxCard, player, "giveAuto").gaintag.add("黑子");
+                        player.addSkill("对弈_mark", true);
+                        player.markSkill("对弈_mark");
+                    } else { 
+                        for (let i = 0; i < cards.length; i++) {
+                            let card = cards[i];
+                            game.broadcastAll(function(card) {
+                                if (get.color(card) !== "red") {
+                                    card.suit = ["heart", "diamond"].randomGet();
+                                }
+                            }, card);
+                            let resTarget = await player.chooseTarget(`将${get.translation(card)}置于一名角色的武将牌上称为“白子”`, true).forResult();
+                            let targets = resTarget.targets;
+                            let t2 = (targets && targets.length) ? targets[0] : player;
+                            
+                            await t2.addToExpansion([card], player, "giveAuto").gaintag.add("白子");
+                            t2.addSkill("对弈_mark", true);
+                            t2.markSkill("对弈_mark");
+                        }
+                    }
+                }
+            },
+            ai: {
+                order: 1,
+                result: {
+                    target: -1,
+                },
+            },
+        },
+        mark: {
+            marktext: "弈",
+            intro: {
+                markcount: function(storage, player) {
+                    return player.getExpansions("黑子").length + player.getExpansions("白子").length;
+                },
+                mark: function (dialog, storage, player) {
+                    var blackCards = player.getExpansions("黑子");
+                    var whiteCards = player.getExpansions("白子");
+                    if (blackCards.length) {
+                        dialog.addText("黑子：");
+                        let bCards = blackCards.map(c => {
+                            let suit = get.color(c) === "black" ? c.suit : ["club", "spade"].randomGet();
+                            return game.createCard(c.name, suit, c.number, c.nature);
+                        });
+                        dialog.addAuto(bCards);
+                    }
+                    if (whiteCards.length) {
+                        dialog.addText("白子：");
+                        let wCards = whiteCards.map(c => {
+                            let suit = get.color(c) === "red" ? c.suit : ["heart", "diamond"].randomGet();
+                            return game.createCard(c.name, suit, c.number, c.nature);
+                        });
+                        dialog.addAuto(wCards);
+                    }
+                },
+                content: "棋数：#",
+            },
+        }
+    }
+},
+              "失气": {
+    locked: true,
+    group: ["失气_check"],
+    checkAll: function (targetPlayer, actionType, delta = 1) {
+        var owner = game.players.find(p => p.hasSkill("失气"));
+        if (targetPlayer) {
+            let p = targetPlayer;
+            let blackCards = p.getExpansions("黑子");
+            let whiteCards = p.getExpansions("白子");
+           
+            let diff = blackCards.length - whiteCards.length;
+            if (actionType === "loseBlack") diff -= delta;
+            if (actionType === "loseWhite") diff += delta;
+            
+            let allowBlackEatWhite = false;
+            let allowWhiteEatBlack = false;
+
+            if (actionType === "addBlack" || actionType === "loseWhite") allowBlackEatWhite = true;
+            if (actionType === "addWhite" || actionType === "loseBlack") allowWhiteEatBlack = true;
+            if (allowBlackEatWhite && diff >= 4) {
+                if (whiteCards.length) p.loseToDiscardpile(whiteCards);
+            } else if (allowWhiteEatBlack && diff <= -4) {
+                if (blackCards.length) p.loseToDiscardpile(blackCards);
+            }
+        }
+        for (let p of game.players) {
+            let blackCards = p.getExpansions("黑子");
+            let whiteCards = p.getExpansions("白子");
+            let diff = blackCards.length - whiteCards.length;
+            if (targetPlayer && p === targetPlayer) {
+                if (actionType === "loseBlack") diff -= delta;
+                if (actionType === "loseWhite") diff += delta;
+            }
+
+            if (diff >= 4) {
+                if (!p.storage.失气_banned) {
+                    if (owner && p === owner) continue;
+                    p.storage.失气_banned = [];
+                    let skills = p.getSkills(null, false, false).filter(function (s) {
+                        let info = get.info(s);
+                        return info && !info.charlotte;
+                    });
+                    if (skills.length) {
+                        p.disableSkill("失气_ban", skills);
+                        p.storage.失气_banned = skills;
+                    }
+                    p.addSkill("失气_debuff");
+                    game.broadcastAll(function (o) {
+                        if (!o) return;
+                        var r=[1,2,3,4].randomGet();
+                        if(r==1)o.say("穷兵黩武，你们还是不曾有长进。");
+                        if(r==2)o.say("难逃一劫。");
+                        if(r==3)o.say("到此认负，局面还不算难看。");
+                        if(r==4)o.say("……何必苦苦挣扎！？");
+                        game.playAudio('..', 'extension', '错乱时空', '音频','失气'+r+'.mp3');
+                    }, owner);     
+                }
+            } else {
+                if (p.storage.失气_banned) {
+                    p.enableSkill("失气_ban");
+                    p.removeSkill("失气_debuff");
+                    delete p.storage.失气_banned;
+                    game.log(p, "因【失气】解除了封印");
+                }
+            }
+        }
+    },
+    subSkill: {
+        check: {
+            trigger: { global: ["addToExpansionAfter", "loseBefore"] },
+            forced: true,
+            silent: true,
+            content: function(event, trigger, player) {
+                if (trigger.name === "addToExpansion") {
+                    let p = trigger.player;
+                    if (!p) return;
+                    let isBlack = trigger.cards && trigger.cards.some(c => p.getExpansions("黑子").includes(c));
+                    let isWhite = trigger.cards && trigger.cards.some(c => p.getExpansions("白子").includes(c));
+                    
+                    if (isBlack) lib.skill.失气.checkAll(p, "addBlack");
+                    else if (isWhite) lib.skill.失气.checkAll(p, "addWhite");
+                } 
+                else if (trigger.name === "lose") {
+                    if(trigger.getParent(2).name=="失气_check")return;
+                    let p = trigger.player;
+                    if (!p) return;
+                    
+                    let evt = trigger.getl(p);
+                    let lostCards = (evt && evt.cards) ? evt.cards : [];
+                    let lostBlackCount = lostCards.filter(c => c.hasGaintag && c.hasGaintag("黑子")).length;
+                    let lostWhiteCount = lostCards.filter(c => c.hasGaintag && c.hasGaintag("白子")).length;
+                    
+                    if (lostBlackCount > 0) {
+                        lib.skill.失气.checkAll(p, "loseBlack", lostBlackCount);
+                    }
+                    if (lostWhiteCount > 0) {
+                        lib.skill.失气.checkAll(p, "loseWhite", lostWhiteCount);
+                    }
+                }
+            }
+        },
+        debuff: {
+            charlotte: true,
+            mark: true,
+            intro: { content: "技能失效且每回合结束时流失一点体力" },
+            trigger: { player: "phaseEnd" },
+            forced: true,
+            content: function() {
+                player.loseHp();
+            },
+        }
+    }
+},
+            "我即火焰":{
+                Effect: function (sourcePlayer) {
+    if (!sourcePlayer || !sourcePlayer.getBoundingClientRect) return;
+
+    const DEBUG = false;
+
+    const container = document.body;
+    const canvas = document.createElement('canvas');
+    canvas.style.cssText = 'position:fixed; left:0; top:0; width:100%; height:100%; pointer-events:none; z-index:9999;';
+    container.appendChild(canvas);
+    const ctx = canvas.getContext('2d');
+
+    function resize() {
+        canvas.width = window.innerWidth || 1920;
+        canvas.height = window.innerHeight || 1080;
+    }
+    resize();
+    window.addEventListener('resize', resize);
+
+    const args = Array.from(arguments);
+    let potentialTargets = args.slice(1).filter(t => t && t.getBoundingClientRect && t.isIn && t.isIn());
+    
+    if (potentialTargets.length === 0) {
+        const enemies = game.players.filter(p => p.isAlive() && p !== sourcePlayer && get.attitude(sourcePlayer, p) < 0);
+        if (enemies.length > 0) {
+            const sRect = sourcePlayer.getBoundingClientRect();
+            const sx = (sRect.left || 0) + (sRect.width || 100) / 2;
+            const sy = (sRect.top || 0) + (sRect.height || 100) / 2;
+            enemies.sort((a, b) => {
+                const aRect = a.getBoundingClientRect();
+                const bRect = b.getBoundingClientRect();
+                const da = Math.hypot((aRect.left||0) + (aRect.width||0) / 2 - sx, (aRect.top||0) + (aRect.height||0) / 2 - sy);
+                const db = Math.hypot((bRect.left||0) + (bRect.width||0) / 2 - sx, (bRect.top||0) + (bRect.height||0) / 2 - sy);
+                return db - da;
+            });
+            potentialTargets = [enemies[0]];
+        } else {
+            potentialTargets = [sourcePlayer];
+        }
+    }
+
+    const getTargetCenter = () => {
+        let sumX = 0, sumY = 0, count = 0;
+        for (const t of potentialTargets) {
+            if (t && t.getBoundingClientRect && t.isIn && t.isIn()) {
+                const r = t.getBoundingClientRect();
+                if (!isNaN(r.left) && !isNaN(r.top)) {
+                    sumX += r.left + r.width / 2;
+                    sumY += r.top + r.height / 2;
+                    count++;
+                }
+            }
+        }
+        if (count === 0 || isNaN(sumX) || isNaN(sumY)) {
+            return { tx: (canvas.width || 1920) * 0.8, ty: (canvas.height || 1080) * 0.5 };
+        }
+        return { tx: sumX / count, ty: sumY / count };
+    };
+
+    const TAU = Math.PI * 2;
+    const T_RISE = 600;
+    const T_CHARGE = 1200;
+    const T_BREATH = 2600;
+    const T_TOTAL = 3600;
+
+    let startTime = null;
+    let particles = [];
+    let stopped = false;
+    let rafId = null;
+
+    const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
+    const lerp = (a, b, t) => a + (b - a) * t;
+    const easeOutCubic = t => 1 - Math.pow(1 - t, 3);
+    const easeInCubic = t => t * t * t;
+
+    function getPositions() {
+        const { tx, ty } = getTargetCenter();
+        const w = canvas.width || 1920, h = canvas.height || 1080;
+
+        const dragonOnRight = tx < w / 2;
+        const hx = dragonOnRight ? w * 0.78 : w * 0.22;
+        const hy = h * 0.5;
+
+        let dx = tx - hx;
+        let dy = ty - hy;
+        let dist = Math.hypot(dx, dy);
+        if (dist < 80 || isNaN(dist)) { dx = 300; dy = 0; dist = 300; }
+
+        let targetAngle = Math.atan2(ty - hy, tx - hx);
+        if (isNaN(targetAngle)) targetAngle = 0;
+
+        const flip = dragonOnRight;
+        let pitch = flip ? Math.PI - targetAngle : targetAngle;
+        while (pitch > Math.PI) pitch -= TAU;
+        while (pitch < -Math.PI) pitch += TAU;
+        pitch = clamp(pitch, -Math.PI / 2.8, Math.PI / 2.8);
+        if (isNaN(pitch)) pitch = 0;
+
+        return { sx: hx, sy: hy, tx, ty, hx, hy, targetAngle, pitch, flip };
+    }
+
+    function getHeadState(time, pos) {
+        let hx = pos.hx, hy = pos.hy, pitch = pos.pitch, flip = pos.flip;
+        
+        if (time < T_RISE) {
+            const p = clamp(time / T_RISE, 0, 1);
+            const e = easeOutCubic(p);
+            const a = pos.targetAngle - Math.PI / 2 + e * Math.PI * 2;
+            const r = 120 + 60 * (1 - e);
+            hx = pos.sx + Math.cos(a) * r;
+            hy = pos.sy + Math.sin(a) * r;
+            pitch = lerp(0, pos.pitch, e);
+            flip = pos.flip;
+        }
+
+        let mouthOpen = 0.15;
+        if (time >= T_RISE && time < T_CHARGE) {
+            const chargeP = clamp((time - T_RISE) / (T_CHARGE - T_RISE), 0, 1);
+            mouthOpen = lerp(0.15, 0.85, easeOutCubic(chargeP));
+        } else if (time >= T_CHARGE) {
+            mouthOpen = 1.25;
+        }
+
+        return { hx, hy, pitch, flip, mouthOpen, targetAngle: pos.targetAngle };
+    }
+
+    function drawAuraRing(center, time, alpha) {
+        const p = clamp(time / T_RISE, 0, 1);
+        const radius = 200 + Math.sin(time * 0.002) * 15;
+        ctx.save();
+        ctx.translate(center.x, center.y);
+        ctx.rotate(time * 0.0004);
+        
+        ctx.beginPath(); ctx.arc(0, 0, radius, 0, TAU);
+        ctx.strokeStyle = `rgba(255, 200, 50, ${alpha * 0.25 * p})`; ctx.lineWidth = 8; ctx.stroke();
+
+        ctx.beginPath(); ctx.setLineDash([15, 20]); ctx.arc(0, 0, radius - 25, 0, TAU);
+        ctx.strokeStyle = `rgba(255, 240, 150, ${alpha * 0.5 * p})`; ctx.lineWidth = 3; ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.restore();
+    }
+
+    function drawDragonBody(hx, hy, angle, time, alpha) {
+        if (isNaN(hx) || isNaN(hy) || isNaN(angle)) return;
+
+        const N = 50;
+        const bodyLen = 460;
+        const dirX = Math.cos(angle), dirY = Math.sin(angle);
+        const perpX = -dirY, perpY = dirX;
+        const phase = time * 0.005;
+
+        const pts = [];
+        for (let i = 0; i < N; i++) {
+            const t = i / (N - 1);
+            const d = t * bodyLen;
+            const swing = Math.sin(t * 6 - phase) * 50 * Math.pow(t, 1.2);
+            const floatY = Math.sin(time * 0.002 - t * 2) * 20 * t;
+            pts.push({ x: hx - dirX * d + perpX * swing, y: hy - dirY * d + perpY * swing + floatY, t });
+        }
+
+        const leftPts = [], rightPts = [], widths = [];
+        for (let i = 0; i < N; i++) {
+            const p = pts[i];
+            const prev = pts[Math.max(0, i - 1)], next = pts[Math.min(N - 1, i + 1)];
+            let tx = next.x - prev.x, ty = next.y - prev.y;
+            const len = Math.hypot(tx, ty) || 1;
+            tx /= len; ty /= len;
+            const nx = -ty, ny = tx;
+            const w = 28 * Math.pow(1 - p.t, 0.6) + 4;
+            widths.push(w);
+            leftPts.push({ x: p.x + nx * w, y: p.y + ny * w });
+            rightPts.push({ x: p.x - nx * w, y: p.y - ny * w });
+        }
+
+        ctx.save();
+        ctx.globalCompositeOperation = 'lighter';
+
+        ctx.beginPath();
+        ctx.moveTo(leftPts[0].x, leftPts[0].y);
+        for (let i = 1; i < N; i++) ctx.lineTo(leftPts[i].x, leftPts[i].y);
+        for (let i = N - 1; i >= 0; i--) ctx.lineTo(rightPts[i].x, rightPts[i].y);
+        ctx.closePath();
+        
+        if (!isNaN(hx) && !isNaN(hy) && !isNaN(pts[N-1].x) && !isNaN(pts[N-1].y)) {
+            const gGlow = ctx.createLinearGradient(hx, hy, pts[N-1].x, pts[N-1].y);
+            gGlow.addColorStop(0, `rgba(255, 230, 100, ${alpha * 0.5})`);
+            gGlow.addColorStop(1, 'rgba(255, 180, 0, 0)');
+            ctx.fillStyle = gGlow;
+            ctx.shadowColor = 'rgba(255, 200, 0, 0.8)'; ctx.shadowBlur = 35;
+            ctx.fill(); ctx.shadowBlur = 0;
+        }
+
+        ctx.beginPath();
+        ctx.moveTo(leftPts[0].x, leftPts[0].y);
+        for (let i = 1; i < N; i++) ctx.lineTo(leftPts[i].x, leftPts[i].y);
+        for (let i = N - 1; i >= 0; i--) ctx.lineTo(rightPts[i].x, rightPts[i].y);
+        ctx.closePath();
+        
+        if (!isNaN(hx) && !isNaN(hy) && !isNaN(pts[N-1].x) && !isNaN(pts[N-1].y)) {
+            const gCore = ctx.createLinearGradient(hx, hy, pts[N-1].x, pts[N-1].y);
+            gCore.addColorStop(0, `rgba(255, 255, 255, ${alpha})`);
+            gCore.addColorStop(0.4, `rgba(255, 220, 100, ${alpha * 0.8})`);
+            gCore.addColorStop(1, 'rgba(255, 150, 0, 0)');
+            ctx.fillStyle = gCore; ctx.fill();
+        }
+
+        for (let i = 2; i < N - 2; i += 2) {
+            const p = pts[i], w = widths[i];
+            const prev = pts[i-1], next = pts[i+1];
+            let tx = next.x - prev.x, ty = next.y - prev.y;
+            const len = Math.hypot(tx, ty) || 1;
+            tx /= len; ty /= len;
+            const angle2 = Math.atan2(ty, tx);
+            
+            ctx.save();
+            ctx.translate(p.x, p.y);
+            ctx.rotate(angle2);
+            ctx.beginPath();
+            ctx.moveTo(-5, -w * 0.6);
+            ctx.quadraticCurveTo(5, 0, -5, w * 0.6);
+            ctx.strokeStyle = `rgba(255, 240, 180, ${alpha * 0.5})`;
+            ctx.lineWidth = 1.5;
+            ctx.stroke();
+            ctx.restore();
+        }
+
+        ctx.beginPath();
+        for (let i = 4; i < N * 0.8; i += 3) {
+            const p = pts[i], w = widths[i];
+            const prev = pts[i-1], next = pts[i+1];
+            let tx = next.x - prev.x, ty = next.y - prev.y;
+            const len = Math.hypot(tx, ty) || 1;
+            tx /= len; ty /= len;
+            const nx = -ty, ny = tx;
+            
+            const finLen = w * 1.8 + Math.sin(time * 0.01 + i) * 5;
+            ctx.moveTo(p.x + nx * w, p.y + ny * w);
+            ctx.quadraticCurveTo(p.x + nx * (w + finLen) + tx * 5, p.y + ny * (w + finLen) + ty * 5, p.x + nx * w + tx * 20, p.y + ny * w + ty * 20);
+        }
+        ctx.strokeStyle = `rgba(255, 200, 80, ${alpha * 0.8})`;
+        ctx.lineWidth = 2.5;
+        ctx.stroke();
+
+        ctx.restore();
+    }
+
+    function drawDragonHead(hx, hy, pitch, flip, open, time, alpha) {
+        if (isNaN(hx) || isNaN(hy) || isNaN(pitch) || isNaN(open)) return;
+
+        ctx.save();
+        ctx.translate(hx, hy);
+        if (flip) ctx.scale(-1, 1);
+        ctx.rotate(pitch);
+
+        const goldLight = `rgba(255, 245, 200, ${alpha})`;
+        const goldMid = `rgba(255, 200, 60, ${alpha * 0.85})`;
+        const goldDark = `rgba(180, 100, 0, ${alpha * 0.6})`;
+
+        ctx.save();
+        ctx.translate(-40, -30);
+        ctx.rotate(time * 0.0008);
+        ctx.beginPath(); ctx.arc(0, 0, 140, 0, TAU);
+        ctx.strokeStyle = `rgba(255, 220, 100, ${alpha * 0.2})`; ctx.lineWidth = 20; ctx.stroke();
+        ctx.beginPath(); ctx.arc(0, 0, 130, 0, TAU);
+        ctx.strokeStyle = goldLight; ctx.lineWidth = 5; ctx.stroke();
+        ctx.beginPath(); ctx.setLineDash([12, 18]); ctx.arc(0, 0, 110, 0, TAU);
+        ctx.strokeStyle = goldMid; ctx.lineWidth = 2.5; ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.restore();
+
+        ctx.save();
+        ctx.globalCompositeOperation = 'lighter';
+        for (let i = 0; i < 14; i++) {
+            ctx.beginPath();
+            const baseY = -30 + (i / 14) * 60;
+            const cp1x = -50 - Math.random() * 20;
+            const cp1y = baseY - 60 - Math.random() * 20;
+            const cp2x = -130 - Math.random() * 40;
+            const cp2y = baseY - 70 + Math.sin(time * 0.004 + i) * 20;
+            const endX = -220 - Math.random() * 60;
+            const endY = baseY - 90 + Math.sin(time * 0.003 + i) * 40;
+
+            ctx.moveTo(0, baseY);
+            ctx.bezierCurveTo(cp1x, cp1y, cp2x, cp2y, endX, endY);
+            
+            ctx.strokeStyle = i % 2 === 0 ? `rgba(255, 230, 150, ${alpha * 0.6})` : `rgba(255, 255, 255, ${alpha * 0.4})`;
+            ctx.lineWidth = 10 + Math.random() * 8;
+            ctx.lineCap = 'round';
+            ctx.stroke();
+        }
+        ctx.restore();
+        for (let i = 0; i < 30; i++) {
+            ctx.beginPath();
+            const baseY = -30 + (i / 30) * 60;
+            const cp1x = -40 - Math.random() * 20;
+            const cp1y = baseY - 50 - Math.random() * 20;
+            const cp2x = -120 - Math.random() * 40;
+            const cp2y = baseY - 70 + Math.sin(time * 0.005 + i) * 30;
+            const endX = -200 - Math.random() * 80;
+            const endY = baseY - 90 + Math.sin(time * 0.004 + i) * 50;
+
+            ctx.moveTo(0, baseY);
+            ctx.bezierCurveTo(cp1x, cp1y, cp2x, cp2y, endX, endY);
+            ctx.strokeStyle = i % 3 === 0 ? '#FFF' : goldLight;
+            ctx.lineWidth = 1.5 + Math.random() * 2;
+            ctx.lineCap = 'round';
+            ctx.stroke();
+        }
+
+        const drawHorn = (offsetX, offsetY, scale) => {
+            ctx.save();
+            ctx.translate(offsetX, offsetY);
+            ctx.scale(scale, scale);
+            ctx.beginPath();
+            ctx.moveTo(0, 0);
+            ctx.quadraticCurveTo(-30, -40, -85, -95);
+            ctx.quadraticCurveTo(-65, -75, -45, -65);
+            ctx.lineTo(-75, -115);
+            ctx.lineTo(-35, -85);
+            ctx.quadraticCurveTo(-25, -65, -15, -45);
+            ctx.lineTo(-35, -75);
+            ctx.quadraticCurveTo(-15, -35, 10, -10);
+            ctx.closePath();
+            ctx.fillStyle = `rgba(20, 15, 10, ${alpha})`;
+            ctx.fill();
+            ctx.strokeStyle = goldLight;
+            ctx.lineWidth = 3.5;
+            ctx.stroke();
+            ctx.strokeStyle = goldMid;
+            ctx.lineWidth = 1.5;
+            ctx.beginPath(); ctx.moveTo(-15, -20); ctx.lineTo(-35, -45); ctx.stroke();
+            ctx.beginPath(); ctx.moveTo(-40, -55); ctx.lineTo(-55, -75); ctx.stroke();
+            ctx.restore();
+        };
+        drawHorn(-15, -25, 1.3);
+        drawHorn(5, -15, 1.0);
+
+        ctx.save();
+        ctx.translate(10, 5); 
+        ctx.rotate(open * 0.45);
+        ctx.beginPath(); 
+        ctx.moveTo(-20, 0); 
+        ctx.quadraticCurveTo(30, 15, 85, 0);
+        ctx.quadraticCurveTo(40, 35, -25, 20);
+        ctx.closePath();
+        const jawGrad = ctx.createLinearGradient(-20, 0, 85, 20);
+        jawGrad.addColorStop(0, goldDark); 
+        jawGrad.addColorStop(0.6, goldMid);
+        jawGrad.addColorStop(1, goldLight);
+        ctx.fillStyle = jawGrad; 
+        ctx.fill();
+        ctx.strokeStyle = goldLight; 
+        ctx.lineWidth = 2; 
+        ctx.stroke();
+
+        ctx.fillStyle = `rgba(255, 255, 255, ${alpha})`;
+        for (let i = 0; i < 5; i++) { 
+            ctx.beginPath(); ctx.moveTo(30 + i * 10, 2); ctx.lineTo(35 + i * 10, 2); ctx.lineTo(33 + i * 10, -10); ctx.fill(); 
+        }
+        ctx.restore();
+
+        ctx.beginPath();
+        ctx.moveTo(-40, 10); 
+        ctx.quadraticCurveTo(-60, -25, -15, -45); 
+        ctx.quadraticCurveTo(15, -60, 35, -40);   
+        ctx.quadraticCurveTo(60, -25, 85, -25);   
+        ctx.quadraticCurveTo(125, -25, 125, 0);   
+        ctx.quadraticCurveTo(70, 20, -15, 10);    
+        ctx.closePath();
+        
+        const headGrad = ctx.createLinearGradient(-20, -40, 120, 15);
+        headGrad.addColorStop(0, `rgba(40, 30, 10, ${alpha})`); 
+        headGrad.addColorStop(0.4, goldMid);
+        headGrad.addColorStop(1, goldLight);
+        ctx.fillStyle = headGrad; 
+        ctx.shadowColor = 'rgba(255, 230, 150, 0.8)';
+        ctx.shadowBlur = 25;
+        ctx.fill(); 
+        ctx.strokeStyle = `rgba(255, 255, 255, ${alpha})`; 
+        ctx.lineWidth = 2; 
+        ctx.stroke();
+        ctx.shadowBlur = 0;
+
+        ctx.beginPath(); ctx.arc(115, -5, 4, 0, TAU); ctx.fillStyle = `rgba(30, 10, 0, ${alpha})`; ctx.fill();
+        ctx.beginPath(); ctx.moveTo(35, -35); ctx.quadraticCurveTo(75, -15, 110, -10); ctx.strokeStyle = `rgba(255, 255, 255, ${alpha * 0.6})`; ctx.lineWidth = 2; ctx.stroke();
+        
+        ctx.fillStyle = `rgba(255,255,255,${alpha})`;
+        for (let i = 0; i < 6; i++) { 
+            ctx.beginPath(); ctx.moveTo(20 + i * 14, 10); ctx.lineTo(26 + i * 14, 10); ctx.lineTo(23 + i * 14, 22); ctx.fill(); 
+        }
+
+        const drawEye = (x, y, scale) => {
+            const r = 12 * scale;
+            const eyeGlow = ctx.createRadialGradient(x, y, 0, x, y, r);
+            eyeGlow.addColorStop(0, `rgba(255, 255, 255, ${alpha})`);
+            eyeGlow.addColorStop(0.3, `rgba(255, 255, 200, ${alpha})`);
+            eyeGlow.addColorStop(1, 'rgba(255, 150, 0, 0)');
+            ctx.beginPath(); ctx.arc(x, y, r, 0, TAU); ctx.fillStyle = eyeGlow; ctx.fill();
+            ctx.beginPath(); ctx.arc(x, y, 3, 0, TAU); ctx.fillStyle = '#FFF'; ctx.fill();
+        };
+        drawEye(25, -25, 1.1); 
+        drawEye(-5, -32, 0.8); 
+
+        const w1 = Math.sin(time * 0.006) * 20;
+        ctx.strokeStyle = goldLight; ctx.lineWidth = 3.5; ctx.lineCap = 'round';
+        ctx.beginPath(); ctx.moveTo(120, 5); ctx.bezierCurveTo(180, 30 + w1, 80, 100 + w1, -60, 80 + w1); ctx.stroke();
+
+        ctx.restore();
+    }
+
+    function drawBreathBeam(mx, my, targetPos, power, time, alpha) {
+        if (power <= 0.01) return;
+        if (isNaN(mx) || isNaN(my) || isNaN(targetPos.tx) || isNaN(targetPos.ty)) return;
+
+        const dx = targetPos.tx - mx, dy = targetPos.ty - my;
+        
+        let len = Math.hypot(dx, dy);
+        if (isNaN(len) || len < 100) len = 300;
+        if (len > 1800) len = 1800; 
+        
+        let angle = Math.atan2(dy, dx);
+        if (isNaN(angle)) angle = 0;
+
+        ctx.save(); ctx.translate(mx, my); ctx.rotate(angle); ctx.globalCompositeOperation = 'lighter';
+        const p = power, w = 70 * p;
+
+        ctx.beginPath(); ctx.moveTo(0, 0);
+        const steps = 12;
+        for (let i = 1; i <= steps; i++) {
+            const t = i / steps, x = t * len;
+            const spread = w * Math.sin(t * Math.PI) * (1 + Math.sin(time * 0.02 + i) * 0.3);
+            ctx.lineTo(x, -spread);
+        }
+        for (let i = steps; i >= 1; i--) {
+            const t = i / steps, x = t * len;
+            const spread = w * Math.sin(t * Math.PI) * (1 + Math.cos(time * 0.02 + i) * 0.3);
+            ctx.lineTo(x, spread);
+        }
+        ctx.closePath();
+        const gFlame = ctx.createLinearGradient(0, 0, len, 0);
+        gFlame.addColorStop(0, `rgba(255, 220, 100, ${alpha * 0.9})`); gFlame.addColorStop(0.6, `rgba(255, 160, 0, ${alpha * 0.6})`); gFlame.addColorStop(1, 'rgba(255, 100, 0, 0)');
+        ctx.fillStyle = gFlame; ctx.fill();
+
+        ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(len, -w * 0.15); ctx.lineTo(len, w * 0.15); ctx.closePath();
+        const gCore = ctx.createLinearGradient(0, 0, len, 0);
+        gCore.addColorStop(0, `rgba(255, 255, 255, ${alpha})`); gCore.addColorStop(0.8, `rgba(255, 255, 230, ${alpha * 0.8})`); gCore.addColorStop(1, 'rgba(255, 200, 50, 0)');
+        ctx.fillStyle = gCore; ctx.fill();
+
+        const taper = 0.7;
+        const strip = (w0, w1, color) => {
+            ctx.beginPath();
+            ctx.moveTo(0, -w0); ctx.lineTo(len, -w1);
+            ctx.lineTo(len,  w1); ctx.lineTo(0,  w0);
+            ctx.closePath();
+            ctx.fillStyle = color; ctx.fill();
+        };
+        strip(12 * p, 12 * p * taper, `rgba(255, 210, 80, ${alpha * 0.85})`);
+        strip(3.5 * p, 3.5 * p * taper, `rgba(255, 255, 255, ${alpha})`);
+
+        for (let i = 0; i < 18; i++) {
+            const t = Math.random();
+            const x = t * len;
+            const side = Math.random() < 0.5 ? -1 : 1;
+            const y = side * 20 * p * (0.5 + Math.random() * 0.5);
+            ctx.beginPath();
+            ctx.moveTo(x, y);
+            ctx.lineTo(x + 8 + Math.random() * 10, y + side * (4 + Math.random() * 6));
+            ctx.strokeStyle = `rgba(255, 190, 60, ${alpha * 0.5})`;
+            ctx.lineWidth = 1.5; ctx.stroke();
+        }
+
+        const tipX = len;
+        const tipGrad = ctx.createRadialGradient(tipX, 0, 0, tipX, 0, 140 * p);
+        tipGrad.addColorStop(0, `rgba(255, 255, 255, ${alpha})`); tipGrad.addColorStop(0.3, `rgba(255, 230, 150, ${alpha * 0.8})`); tipGrad.addColorStop(1, 'rgba(255, 200, 50, 0)');
+        ctx.beginPath(); ctx.arc(tipX, 0, 140 * p, 0, TAU); ctx.fillStyle = tipGrad; ctx.fill();
+
+        for (let i = 0; i < 4; i++) {
+            const a = (Math.random() - 0.5) * 0.4;
+            ctx.beginPath(); ctx.moveTo(len - 20, 0); ctx.lineTo(len + Math.cos(a)*60, Math.sin(a)*60);
+            ctx.strokeStyle = `rgba(255,255,255,${alpha*0.8})`; ctx.lineWidth = 2 + Math.random()*3; ctx.stroke();
+        }
+        ctx.restore();
+    }
+
+    function spawnParticles(mx, my, tx, ty, count, power) {
+        if (isNaN(mx) || isNaN(my) || isNaN(tx) || isNaN(ty)) return;
+        const angle = Math.atan2(ty - my, tx - mx);
+        for (let i = 0; i < count; i++) {
+            const a = angle + (Math.random() - 0.5) * 0.6;
+            const sp = (18 + Math.random() * 34) * (0.5 + power * 0.5);
+            particles.push({ x: mx, y: my, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp, life: 0, maxLife: 34 + Math.random() * 26, size: 2 + Math.random() * 4, hue: 40 + Math.random() * 20, mode: 0 });
+        }
+        const thin = Math.round(count * 0.6);
+        for (let i = 0; i < thin; i++) {
+            const a = angle + (Math.random() - 0.5) * 0.35;
+            const sp = (22 + Math.random() * 38) * (0.5 + power * 0.5);
+            particles.push({ x: mx, y: my, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp, life: 0, maxLife: 22 + Math.random() * 18, size: 1.2 + Math.random() * 2, hue: 35 + Math.random() * 15, mode: 2 });
+        }
+    }
+
+    function spawnHitParticles(tx, ty, count, power) {
+        if (isNaN(tx) || isNaN(ty)) return;
+        for (let i = 0; i < count; i++) {
+            const a = Math.random() * TAU;
+            const sp = (8 + Math.random() * 22) * power;
+            particles.push({ x: tx, y: ty, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp, life: 0, maxLife: 22 + Math.random() * 22, size: 2 + Math.random() * 3, hue: 40 + Math.random() * 20, mode: 1 });
+        }
+    }
+
+    function updateAndDrawParticles() {
+        particles = particles.filter(p => {
+            p.life++; if (p.life > p.maxLife) return false;
+            p.x += p.vx; p.y += p.vy; p.vx *= 0.97; p.vy *= 0.97;
+            if (p.mode === 1) p.vy += 0.2; else p.vy -= 0.1;
+            const k = 1 - p.life / p.maxLife, r = p.size * (0.5 + k * 0.5);
+            ctx.beginPath();
+            if (p.mode === 0) {
+                ctx.save(); ctx.translate(p.x, p.y); ctx.rotate(Math.atan2(p.vy, p.vx));
+                ctx.ellipse(0, 0, r * 4, r, 0, 0, TAU); ctx.fillStyle = `hsla(${p.hue}, 100%, 80%, ${k})`; ctx.fill(); ctx.restore();
+            } else if (p.mode === 2) {
+                ctx.save(); ctx.translate(p.x, p.y); ctx.rotate(Math.atan2(p.vy, p.vx));
+                ctx.ellipse(0, 0, r * 2.2, r * 0.7, 0, 0, TAU); ctx.fillStyle = `hsla(${p.hue}, 100%, 90%, ${k})`; ctx.fill(); ctx.restore();
+            } else {
+                ctx.arc(p.x, p.y, r, 0, TAU); ctx.fillStyle = `hsla(${p.hue}, 100%, 85%, ${k})`; ctx.fill();
+            }
+            return true;
+        });
+    }
+
+    function draw(ts) {
+        if (stopped) return;
+        if (startTime === null) startTime = ts;
+        const time = ts - startTime;
+
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        if (time > T_TOTAL) { stop(); return; }
+
+        let alpha = 1;
+        if (time < 200) alpha = time / 200;
+        if (time > T_BREATH) alpha = 1 - easeInCubic(clamp((time - T_BREATH) / (T_TOTAL - T_BREATH), 0, 1));
+
+        const pos = getPositions();
+        const st = getHeadState(time, pos);
+        
+        const cp = Math.cos(st.pitch), sp = Math.sin(st.pitch);
+        const localToWorld = (lx, ly) => {
+            const rx = lx * cp - ly * sp;
+            const ry = lx * sp + ly * cp;
+            return { x: st.hx + (st.flip ? -rx : rx), y: st.hy + ry };
+        };
+
+        const mouth = localToWorld(12, 19);
+        const mouthX = mouth.x, mouthY = mouth.y;
+        const orb = localToWorld(95, 6);
+        const orbX = orb.x, orbY = orb.y;
+
+        const charging = time >= T_RISE && time < T_CHARGE;
+        let breathPower = 0;
+        if (time >= T_CHARGE) {
+            if (time < T_CHARGE + 150) breathPower = (time - T_CHARGE) / 150;
+            else if (time < T_BREATH) breathPower = 1;
+            else breathPower = Math.max(0, 1 - (time - T_BREATH) / 300);
+        }
+        breathPower = clamp(breathPower, 0, 1);
+
+        ctx.save();
+        if (breathPower > 0.5) {
+            const s = (breathPower - 0.5) * 12;
+            ctx.translate((Math.random() - 0.5) * s, (Math.random() - 0.5) * s);
+        }
+
+        drawAuraRing({x: pos.sx, y: pos.sy}, time, alpha);
+
+        ctx.globalCompositeOperation = 'lighter';
+        if (alpha > 0.01) {
+            drawDragonBody(st.hx, st.hy, st.targetAngle, time, alpha);
+        }
+
+        if (charging) {
+            const p = clamp((time - T_RISE) / (T_CHARGE - T_RISE), 0, 1);
+            const orbR = (15 + 40 * easeOutCubic(p)) * (0.9 + Math.sin(time * 0.02) * 0.1);
+            const orbG = ctx.createRadialGradient(orbX, orbY, 0, orbX, orbY, orbR);
+            orbG.addColorStop(0, `rgba(255, 255, 255, ${alpha})`); orbG.addColorStop(0.5, `rgba(255, 240, 150, ${alpha * 0.8})`); orbG.addColorStop(1, 'rgba(255, 200, 0, 0)');
+            ctx.beginPath(); ctx.arc(orbX, orbY, orbR, 0, TAU); ctx.fillStyle = orbG; ctx.fill();
+        }
+
+        if (breathPower > 0) {
+            drawBreathBeam(mouthX, mouthY, pos, breathPower, time, alpha);
+            if (Math.random() < 0.9) {
+                spawnParticles(mouthX, mouthY, pos.tx, pos.ty, Math.round(5 * breathPower), breathPower);
+                spawnHitParticles(pos.tx, pos.ty, Math.round(4 * breathPower), breathPower);
+            }
+        }
+
+        ctx.globalCompositeOperation = 'source-over';
+        if (alpha > 0.01) drawDragonHead(st.hx, st.hy, st.pitch, st.flip, st.mouthOpen, time, alpha);
+
+        if (DEBUG) {
+            ctx.save();
+            ctx.globalCompositeOperation = 'source-over';
+            ctx.fillStyle = '#00ff00'; ctx.beginPath(); ctx.arc(st.hx, st.hy, 9, 0, TAU); ctx.fill();
+            ctx.fillStyle = '#ff2222'; ctx.beginPath(); ctx.arc(mouthX, mouthY, 9, 0, TAU); ctx.fill();
+            ctx.fillStyle = '#22aaff'; ctx.beginPath(); ctx.arc(orbX, orbY, 9, 0, TAU); ctx.fill();
+            ctx.restore();
+        }
+
+        ctx.globalCompositeOperation = 'lighter';
+        updateAndDrawParticles();
+
+        ctx.restore();
+        rafId = requestAnimationFrame(draw);
+    }
+
+    function stop() {
+        if (stopped) return;
+        stopped = true;
+        if (rafId) cancelAnimationFrame(rafId);
+        window.removeEventListener('resize', resize);
+        if (canvas.parentNode) canvas.parentNode.removeChild(canvas);
+        particles = [];
+    }
+
+    sourcePlayer.clGoldenDragonStopped = false;
+    sourcePlayer.clStopGoldenDragonBreath = function () {
+        sourcePlayer.clGoldenDragonStopped = true;
+        stop();
+    };
+
+    rafId = requestAnimationFrame(draw);
+},
+
+                mod:{
+                    cardnature:function(card,player){
+                      return 'fire';
+                    },
+                },
+                audio:"ext:错乱时空/音频:2",
+                trigger:{
+                   source:"damageBefore",
+                },
+                forced:true,
+                nobracket:true,
+                priority:1,
+                filter:function(event,player){
+                       return event.getParent(2).name!="我即火焰";
+               },
+                async content(event,trigger,player){
+                 trigger.nature="fire";
+                 if(trigger.player!=player){
+                    if(!trigger.player.hasSkill("燃烧")||trigger.player.storage.燃烧<4)trigger.player.cl_ranshao(player,"add");
+                 if(trigger.player.storage.燃烧>=4){
+                trigger.player.cl_abdamage(trigger.num+2,"fire",player);
+                trigger.player.storage.燃烧=0;
+                trigger.player.removeSkill("燃烧");
+                  }
+                 }
+                },
+                group:["我即火焰_recover"],
+                subSkill:{
+                   recover:{
+                     trigger:{
+                        source:"damageEnd",
+                     },
+                     forced:true,
+                     filter:function(event,player){
+                       return event.num>0;
+                     },
+                     content:function(){
+                         player.recover(trigger.num*0.05);
+                     },
+                     sub:true,
+                     sourceSkill:"我即火焰",
+                   }
+                },
+            },
+            "阂断骤雪": {
+        audio:"ext:错乱时空/音频:2",
+        nobracket: true,
+        mark:true,
+                marktext:"阂",
+                intro: {
+                    name:"阂断骤雪",
+                    content: function (storage, player, skill) {
+                        var text = "";
+                        for(var i=0;i<player.storage.阂断骤雪time.length;i++){
+                           if(i==0)text=text+"<li>第"+(i+1)+"层buff持续回合："+player.storage.阂断骤雪time[i];
+                           else text=text+"<br><li>第"+(i+1)+"层buff持续回合："+player.storage.阂断骤雪time[i];
+                        }
+                        if(player.storage.阂断骤雪time.length>0&&player.storage.阂断骤雪buff>0)return text;
+                        else return "当前无buff";
+                    },
+               },
+        chargeSkill: 5,
+        init: function (player) {
+          player.addCharge(3); 
+          player.storage.阂断骤雪buff=0;
+          player.storage.阂断骤雪time=[];
+          player.storage.阂断骤雪time2=0;
+        },
+        trigger: {
+          player: "damageBegin4",
+        },
+        forced: true,
+        filter: function (event, player) {
+          return player.countCharge() >= 1;
+        },
+        content: function () {
+          player.removeCharge(1);
+          trigger.num=trigger.num*0.1;
+          if(trigger.source&&trigger.source!=player)trigger.source.damage();
+          player.storage.阂断骤雪buff+=1;
+          player.storage.阂断骤雪time.push(5);
+          game.broadcastAll(function (player) {
+                 game.playAudio('..', 'extension', '错乱时空', '音频','阂断骤雪音效' + '.mp3')
+                     }, player);
+        },
+        group:["阂断骤雪_buff","阂断骤雪_time"],
+        subSkill:{
+           buff:{
+               trigger:{
+                  source:"damageBegin1",
+                  player:"damageBegin3",
+               },
+               filter:function(event,player){
+                  return player.storage.阂断骤雪buff>0;
+               },
+               forced:true,
+               content:function(){
+                   if(trigger.source&&trigger.source==player)trigger.num+=(player.storage.阂断骤雪buff*0.2);
+                   if(trigger.player==player)trigger.num-=(player.storage.阂断骤雪buff*0.2);
+               },
+               sub:true,
+               sourceSkill:"阂断骤雪",
+           },
+           time:{
+               trigger:{
+                  global:"phaseAfter",
+               },
+               direct:true,
+               forced:true,
+               content:function(){
+                   player.storage.阂断骤雪time2++;
+                   if(player.storage.阂断骤雪time2>=3){
+                   player.addCharge(1);
+                   player.storage.阂断骤雪time2=0;
+                   }
+                   for (var i = player.storage.阂断骤雪time.length - 1; i >= 0; i--) {
+    player.storage.阂断骤雪time[i]--;
+    if (player.storage.阂断骤雪time[i] <= 0) {
+        player.storage.阂断骤雪buff -= 1;
+        player.storage.阂断骤雪time.splice(i, 1);
+                }
+              }
+               },
+               sub:true,
+               sourceSkill:"阂断骤雪",
+           },
+        }
+      },
+            "日冕重烈":{
+                audio:"ext:错乱时空/音频:1",
+                mod:{
+                    "cardEnabled2":function (card,player){
+            if(get.position(card)=='h'&&player.storage.日冕重烈time>0) return false;
+        },
+                },
+                intro: {
+    name: "日冕重烈",
+    content: function (storage, player, skill) {
+        var targets = player.storage.日冕重烈target || [];
+        var names = [];
+        for (var i = 0; i < targets.length; i++) {
+            names.push(get.translation(targets[i].name) || "未知");
+        }
+        var text = "<li>当前状态：已发动"
+            + "<br><li>顺序：" + player.storage.日冕重烈fx
+            + "<br><li>持续回合：" + player.storage.日冕重烈time
+            + "<br><li>当前目标：" + (names.length ? names.join("、") : "无")
+            + "<br><li>过载：" + (player.storage.日冕重烈gz ? "是" : "否");
+           if(player.storage.日冕重烈)return text;
+           if(!player.storage.日冕重烈)return "未发动";
+     },
+},
+                nobracket: true,
+                mark:true,
+                limited:true,
+                skillAnimation:true,
+                animationStr:"日冕重烈",
+                animationColor:"fire",
+                init:function (player){
+                   player.storage.日冕重烈=false;
+                },
+                enable:"phaseUse",
+                filter:function(event,player){
+                   if(player.storage.日冕重烈)return false;
+                   return true;
+               },
+               filterTarget:function (card,player,target){
+                  return player!=target;
+               },
+               selectTarget:[1,2],
+               multitarget:false,
+               async content(event,trigger,player){
+                 var targets=event.targets;
+                 const {result:{control}} = await player.chooseControl("顺时针","逆时针").set('prompt','请选择一个方向');
+                 player.storage.日冕重烈fx=control;
+                 player.storage.日冕重烈target=targets;
+                 player.storage.日冕重烈time=5;
+                 player.storage.日冕重烈gz=false;
+                 player.storage.日冕重烈=true;
+               },
+               group:["日冕重烈_effect","日冕重烈_time"],
+               subSkill:{
+                  effect:{
+                     trigger:{
+                        global:"phaseAfter",
+                     },
+                     priority:2,
+                     filter:function(event,player){
+                       return player.storage.日冕重烈&&player.storage.日冕重烈time>0;
+                     },
+                     async content(event,trigger,player){
+                       player.storage.日冕重烈time--;
+                       if(player.storage.日冕重烈time<=0){
+                       const {result:{bool}} = await player.chooseBool("是否发动“过载”日冕状态");
+                                                                  if(bool){
+                          player.loseHp();
+                          player.storage.日冕重烈time++;
+                          player.storage.日冕重烈gz=true;
+                          game.broadcastAll(function (player) {
+                 game.playAudio('..', 'extension', '错乱时空', '音频','日冕过载音效' + '.mp3')
+                     }, player);
+                        }
+                       }
+                       if(!player.storage.日冕重烈gz)player.useCard({name:"sha",nature:"fire"},player.storage.日冕重烈target);
+                       else for(var i of player.storage.日冕重烈target)i.damage("fire");
+                     },
+                     forced:true,
+                     sub:true,
+                     sourceSkill:"日冕重烈",
+                  },
+                  die:{
+                     trigger:{
+                        global:"dieAfter",
+                     },
+                     filter:function(event,player){
+                        return player.storage.日冕重烈target.includes(event.player);
+                     },
+                     direct:true,
+                     forced:true,
+                     content:function(){
+                        if(player.storage.日冕重烈fx=="顺时针"){
+                        var pre = trigger.player.getPrevious();
+                        if(pre!=player)player.storage.日冕重烈target.push(pre);
+                        }
+                        if(player.storage.日冕重烈fx=="逆时针"){
+                        var next = trigger.player.getNext();
+                        if(pre!=player)player.storage.日冕重烈target.push(next);
+                        }
+                    player.storage.日冕重烈target.remove(trigger.player);
+                     },
+                     sub:true,
+                     sourceSkill:"日冕重烈",
+                  }
+               }
+            },
+            "灼热附着":{
+               init:function(player){
+                   if(player.hasSkill("寒冷附着")||player.hasSkill("麻痹附着"))player.removeSkill("灼热附着");
+               },
+               trigger:{
+                  player:"damageBegin",
+               },
+               mark:true,
+               marktext:"灼热附着",
+               forced:true,
+               charlotte: true,
+               nobracket:true,
+               filter:function(event,player){
+                   return event.nature!=undefined;
+               },
+               content:function(){
+                   trigger.nature="fire";
+                   var source=trigger.source||undefined;
+                   player.cl_ranshao(source);
+                   player.removeSkill("灼热附着");
+               },
+            },
+            "寒冷附着":{
+               init:function(player){
+                   if(player.hasSkill("灼热附着")||player.hasSkill("麻痹附着"))player.removeSkill("寒冷附着");
+               },
+               trigger:{
+                  player:"damageBegin",
+               },
+               mark:true,
+               marktext:"寒冷附着",
+               forced:true,
+               charlotte: true,
+               nobracket:true,
+               filter:function(event,player){
+                   return event.nature!=undefined;
+               },
+               content:function(){
+                   trigger.nature="ice";
+                   var source=trigger.source||undefined;
+                   player.cl_hanleng(2,source);
+                   player.removeSkill("寒冷附着");
+               },
+            },
+            "麻痹附着":{
+               init:function(player){
+                   if(player.hasSkill("灼热附着")||player.hasSkill("寒冷附着"))player.removeSkill("麻痹附着");
+               },
+               trigger:{
+                  player:"damageBegin",
+               },
+               mark:true,
+               marktext:"麻痹附着",
+               forced:true,
+               charlotte: true,
+               nobracket:true,
+               filter:function(event,player){
+                   return event.nature!=undefined;
+               },
+               content:function(){
+                   trigger.nature="thunder";
+                   var source=trigger.source||undefined;
+                   player.cl_hanleng(2,source);
+                   player.removeSkill("麻痹附着");
+               },
+            },
+            "乘兴起笔":{
+                audio:"ext:错乱时空/音频:1",
+                trigger:{
+                   source:"damageBefore",
+                },
+                nobracket: true,
+                filter:function(event,player){
+                   return !event.player.hasSkill("寒冷附着")&&!event.player.hasSkill("灼热附着")&&!event.player.hasSkill("麻痹附着");
+                },
+                async content(event,trigger,player){
+        var choices = ["灼热附着","寒冷附着"];
+        var choiceList = ["下次受到属性伤害时改为火属性伤害且陷入<a class='cl_ranshao' onclick=\"javascript:window.cl_ranshao();\">燃烧</a>","下次受到属性伤害时改为冰属性伤害且陷入持续2回合的<a class='cl_hanleng' onclick=\"javascript:window.cl_hanleng();\">寒冷</a>","下次受到属性伤害时改为雷属性伤害且获得2层<a class='cl_mabi' onclick=\"javascript:window.cl_mabi();\">麻痹</a>"];
+        if(typeof lib.config.clsk_jswj.祀_mingzuo=="number"&&lib.config.clsk_jswj.祀_mingzuo>=2) {
+            choices.push("麻痹附着");
+        } else {
+            choiceList[2] = '<span style="opacity:0.5">' + choiceList[2] + "（请提升命座以解锁此项）</span>";
+        };
+        if(choices.length<=0)return false;
+        const {result:{control}}=await player
+            .chooseControl(choices, "cancel2")
+            .set("choiceList", choiceList)
+            .set("prompt", "取消伤害，为"+get.translation(event.player)+"添加一种附着")
+            .set('ai',function(event,player,card){
+           var player=_status.event.player;
+           var att=get.attitude(player,trigger.player);
+           if(att>0){
+                  if(choices.length>1)return ["灼热附着","寒冷附着"].randomGet();
+                  else return "寒冷附着";
+           }else{
+                  if(choices.length>2)return ["灼热附着","寒冷附着","麻痹附着"].randomGet();
+                  if(choices.length>1)return ["灼热附着","寒冷附着"].randomGet();
+                  else return "灼热附着";
+           }
+        });
+        if(control)trigger.player.addSkill(control);
+                   trigger.cancel();  
+                },
+            },
+            "墨魂连接":{
+                mod:{
+                    "cardEnabled2":function (card,player){
+             return false;
+        },
+                },
+                trigger:{
+                   player:["damageEnd","loseHpEnd","soulDamageEnd","loseSoulEnd","cl_yichangzhuangtai"],
+                },
+                forced:true,
+                charlotte:true,
+                filter:function(event,player){
+                    return game.clKL_master(player).isAlive();
+                },
+                async content(event,trigger,player){
+                 var master = game.clKL_master(player);
+                 if(trigger.name=="damage"){
+                    master.damage(trigger.num,trigger.nature,trigger.source||'nosource')._triggered=null;
+                 }
+                 if(trigger.name=="loseHp"){
+                    master.loseHp(trigger.num);
+                 }
+                 if(trigger.name=="loseSoul"){
+                    master.loseSoul(trigger.num);
+                 }
+                 if(trigger.name=="soulDamage"){
+                    master.soulDamage(trigger.num,trigger.source||'nosource');
+                }
+                if(event.triggername=="cl_yichangzhuangtai"){
+                    if(trigger.effect!="cl_jiaoxie"){
+                    master[trigger.effect](trigger.type,trigger.num,trigger.source||'nosource');
+                  }
+                  else if(trigger.effect=="cl_jiaoxie"){
+                  master.cl_jiaoxie(trigger.source||'nosource',trigger.time);
+                  }
+                }
+              },
+            },
+             "河山共影":{
+                enable:"phaseUse",
+                nobracket:true,
+                filterTarget:function(card,player,target){
+        return target!=player&&target.soulhp==ui.selected.cards.length&&!target.hasSkill("墨魂连接")&&!game.clKL_alivePuppets(target).some(current=>current.name=="墨魂");
+    },
+    filterCard:true,
+    position:"h",
+    check:function(card){
+        if(!game.hasPlayer(function(current){
+            return current!=_status.event.player&&current.soulhp==ui.selected.cards.length;
+        })) return 0;
+        return 6-get.value(card);
+    },
+    selectCard:function(){
+        if(!ui.selected.targets.length) return [1,_status.event.player.countCards('h')];
+        if(typeof lib.config.clsk_jswj.祀_mingzuo=="number"&&lib.config.clsk_jswj.祀_mingzuo>=3)return Math.min((ui.selected.targets[0].soulhp-1),_status.event.player.countCards('h'));
+        return Math.min(ui.selected.targets[0].soulhp,_status.event.player.countCards('h'));
+    },
+    async content(event,trigger,player){
+       var target=event.target;
+       target.cl_KuiLei({
+                    id:'墨魂',
+                    name:'墨魂',
+                    hp:Math.min(target.soulhp,4),
+                    sex:'none',
+                    initCards:0,
+                    standImg:'ext:错乱时空/墨魂.jpg',
+                    nomove:false,
+                    mode:'auto', 
+                    skills:["墨魂连接"],
+                    targetPosPlayer:target.previous,
+                });
+    },
+             },
             "斩落众神头颅的那片废墟":{
    ronghe:function(player,card, log, init) {
     if (init !== false) {
@@ -74903,10 +78970,8 @@ var b = player.storage.暴武maxHp !== undefined ? player.storage.暴武maxHp : 
                             if(i==player)continue;
                             if(i.group=="shen")continue;
                             if(!i.isLinked())i.link(true);
-                            i.addSkill('制裁');
-                            i.storage.制裁=1;
-                            i.syncStorage('制裁');
-                            i.addTempSkill('缴械','phaseAfter');
+                            i.cl_zhicai(player);
+                            i.cl_jiaoxie(player,"phaseAfter");
                           }
                         }
                         if(i.name=="J捷克罗姆"){
@@ -75233,18 +79298,7 @@ var b = player.storage.暴武maxHp !== undefined ? player.storage.暴武maxHp : 
          trigger.cancel();
          player.discard(trigger.player.getCards('j'));
          if(trigger.source){
-             if(trigger.source.storage.寒冷>0){
-        trigger.source.storage.寒冷=0;
-        trigger.source.syncStorage('寒冷');
-        trigger.source.removeSkill('寒冷');
-        trigger.source.addSkill('冻结');
-        trigger.source.storage.冻结=2;
-        trigger.source.syncStorage('冻结');
-}else{
-    trigger.source.addSkill('寒冷');
-    trigger.source.storage.寒冷=2;
-    trigger.source.syncStorage('寒冷');
-}
+          trigger.source.cl_hanleng(2,player);
          }
                },
             },
@@ -75258,19 +79312,8 @@ var b = player.storage.暴武maxHp !== undefined ? player.storage.暴武maxHp : 
     },
                 forced:true,
                 content:function (){
-        if(trigger.player.storage.寒冷>0){
-            trigger.player.storage.寒冷=0;
-            trigger.player.syncStorage('寒冷');  
-           trigger.player.removeSkill('寒冷');
-            trigger.player.addSkill('冻结');
-            trigger.player.storage.冻结=1;
-            trigger.player.syncStorage('冻结');
-        }else{
-          trigger.player.addSkill('寒冷');
-            trigger.player.storage.寒冷=1;
-            trigger.player.syncStorage('寒冷');  
-        }        
-    },
+                  trigger.player.cl_hanleng(player);
+                },
                 subSkill:{
                     fj:{
                         trigger:{
@@ -75282,19 +79325,8 @@ var b = player.storage.暴武maxHp !== undefined ? player.storage.暴武maxHp : 
     },
                         forced:true,
                         content:function (){
-        if(trigger.source.storage.寒冷>0){
-            trigger.source.storage.寒冷=0;
-            trigger.source.syncStorage('寒冷');  
-           trigger.source.removeSkill('寒冷');
-            trigger.source.addSkill('冻结');
-            trigger.source.storage.冻结=2;
-            trigger.source.syncStorage('冻结');
-        }else{
-          trigger.source.addSkill('寒冷');
-            trigger.source.storage.寒冷=2;
-            trigger.source.syncStorage('寒冷');  
-        }        
-    },
+                        trigger.source.cl_hanleng(2,player);
+                        },
                         sub:true,
                     },
                 },
@@ -75393,14 +79425,9 @@ var b = player.storage.暴武maxHp !== undefined ? player.storage.暴武maxHp : 
         if(result.bool){
             player.logSkill('J雷吼炮',result.targets);
             if(player.storage.J雷吼炮>0){
-                result.targets[0].addSkill("麻痹");
-                result.targets[0].storage.麻痹=4;
-                result.targets[0].syncStorage("麻痹");
+                result.targets[0].cl_mabi(4,player);
             }else{
-                result.targets[0].damage(1,'thunder');
-                result.targets[0].addSkill("麻痹");
-                result.targets[0].storage.麻痹=2;
-                result.targets[0].syncStorage("麻痹");
+                result.targets[0].cl_mabi(2,player);
                 player.storage.J雷吼炮+=1;
             }
         }
@@ -75491,9 +79518,7 @@ var b = player.storage.暴武maxHp !== undefined ? player.storage.暴武maxHp : 
                 return player.name=="源·天将士";
             },
                         content:function (){
-                trigger.player.addSkill("制裁");
-                trigger.player.storage.制裁=2;
-                trigger.player.syncStorage("制裁");
+                trigger.player.cl_zhicai(2,player);
             },
                         sub:true,
                     },
@@ -75645,7 +79670,7 @@ var b = player.storage.暴武maxHp !== undefined ? player.storage.暴武maxHp : 
     },
                         forced:true,
                         content:function (){
-                            if(!trigger.player.hasSkill("燃烧"))trigger.player.addSkill("燃烧");
+                            if(!trigger.player.hasSkill("燃烧"))trigger.player.cl_ranshao(player);
                             else trigger.num+=1;
                         },
                         group:["J黄昏_end"],
@@ -75672,7 +79697,7 @@ var b = player.storage.暴武maxHp !== undefined ? player.storage.暴武maxHp : 
          if(game.players[i].group=='shen'){
                var a=game.players[i];
                 if(a!=player){                  
-                   a.addTempSkill('缴械','phaseEnd');
+                   a.cl_jiaoxie(player,'phaseEnd');
                 }
             }
         }
@@ -75816,9 +79841,7 @@ var b = player.storage.暴武maxHp !== undefined ? player.storage.暴武maxHp : 
         if(result.bool==false){
             var next=player.storage.J剑雨滂沱;
             next.damage('thunder');
-            next.addSkill("制裁");
-            next.storage.制裁=1;
-            next.syncStorage("制裁");
+            next.cl_zhicai(player);
         }       
         "step 3"
         var next=player.storage.J剑雨滂沱.getNext();
@@ -76028,9 +80051,7 @@ var b = player.storage.暴武maxHp !== undefined ? player.storage.暴武maxHp : 
                    if(get.color(card)=='red')red+=1;
                 if(get.color(card)=='black')black+=1;
                 };
-        target.addSkill("制裁");
-        target.storage.制裁=3;
-        target.syncStorage("制裁");
+        target.cl_zhicai(3,player);
         if(red>black)target.damage(red-black)._triggered=null;
         if(red<black)target.damage(black-red)._triggered=null;
         player.storage.J光子喷涌=true;
@@ -76673,11 +80694,6 @@ var b = player.storage.暴武maxHp !== undefined ? player.storage.暴武maxHp : 
                 },
             },
             "J天途":{
-               mod:{
-                    cardname:function (card){
-            if(lib.card[card.name].type=='trick') return 'sha';
-        },
-               },
                trigger:{
                     player:"useCardToPlayered",
                 },
@@ -77991,6 +82007,61 @@ var b = player.storage.暴武maxHp !== undefined ? player.storage.暴武maxHp : 
                 },
             },
     },
+    //动态翻译
+    dynamicTranslate:{
+       晦明(player, skill) {
+		const bool = player.storage[skill];
+        let yang = "摸一张牌",
+            yin = "回复1点体力";
+        if (bool) {
+            yang = `<span class='firetext'>${yang}</span>`;
+        } else {
+            yin = `<span class='bluetext'>${yin}</span>`;
+        }
+        let start = `转换技，出牌阶段限1次，你可以：`,
+            end = "。你对【晦明】阴阳状态与你不同的角色造成的伤害+1，对与你相同的角色造成的伤害-1。";
+        return `${start}阴、${yin}；阳、${yang}${end}`;
+	  },
+	  相合(player, skill) {
+		const bool = player.storage[skill];
+        let yang = "视为对其使用一张火攻",
+            yin = "令其横置";
+        if (bool) {
+            yang = `<span class='firetext'>${yang}</span>`;
+        } else {
+            yin = `<span class='bluetext'>${yin}</span>`;
+        }
+        let start = `转换技，游戏开始时，你令所有角色获得技能【晦明】。出牌阶段限1次，你可以选择一名角色的一个转换技：`,
+            end = "。然后你选择的那个转换技阴阳状态更改。";
+        return `${start}阴、${yin}；阳、${yang}${end}`;
+	  },
+	  离聚(player, skill) {
+		const bool = player.storage[skill];
+        let yang = "弃置数量高的那种颜色的牌",
+            yin = "获得数量低的那种颜色的牌";
+        if (bool) {
+            yang = `<span class='firetext'>${yang}</span>`;
+        } else {
+            yin = `<span class='bluetext'>${yin}</span>`;
+        }
+        let start = `转换技，出牌阶段限1次，若你的手牌中黑色牌与红色牌的数量不相同，你可以：`,
+            end = "。直至手牌中黑色牌与红色牌数量相同。若你获得/失去的是黑色/红色牌，你流失1点体力。";
+        return `${start}阴、${yin}；阳、${yang}${end}`;
+	  },
+	  化易(player, skill) {
+		const bool = player.storage[skill];
+        let yang = "令一名角色回复1点体力",
+            yin = "对一名角色造成1点伤害";
+        if (bool) {
+            yang = `<span class='firetext'>${yang}</span>`;
+        } else {
+            yin = `<span class='bluetext'>${yin}</span>`;
+        }
+        let start = `转换技，出牌阶段限1次，你可以弃置一张黑色牌和一张红色牌：。`,
+            end = "。";
+        return `${start}阴、${yin}；阳、${yang}${end}`;
+	  },
+    },
     translate:{
             "推进之王":"推进之王",
             "黑岩射手":"黑岩射手",
@@ -78289,7 +82360,6 @@ var b = player.storage.暴武maxHp !== undefined ? player.storage.暴武maxHp : 
             "魔化至高骑士":"魔化至高骑士",
             "SP星熊":"SP星熊",
             "cl_神赵云":"神赵云",
-            "摆烂的猫":"摆烂的猫",
             "星宫六喰":"星宫六喰",
             "星宫六喰1":"星宫六喰",
             "星宫六喰2":"星宫六喰",
@@ -78330,7 +82400,6 @@ var b = player.storage.暴武maxHp !== undefined ? player.storage.暴武maxHp : 
             "诺雅":"诺雅",
             "日月神·诺雅":"日月神·诺雅",
             "望":"望",
-            "新SP陈":"新SP陈",
             "孙胜男":"孙胜男",
             "盛怒":"盛怒",
             "妒":"妒",
@@ -78435,10 +82504,38 @@ var b = player.storage.暴武maxHp !== undefined ? player.storage.暴武maxHp : 
             "红莲末炎":"红莲末炎",
             "界重岳":"界重岳",
             "朔":"<span class='shuo shuo--gradient' data-text='朔'>朔</span>",
-            "新迷迭香":"新迷迭香",
-            "新迷迭香1":"新迷迭香",
-            "新迷迭香2":"新迷迭香",
-            "新迷迭香3":"新迷迭香",
+            "新迷迭香_prefix": "新生",
+            "新迷迭香1_prefix": "新生",
+            "新迷迭香2_prefix": "新生",
+            "新迷迭香3_prefix": "新生",
+            "新迷迭香":"新生迷迭香",
+            "新迷迭香1":"新生迷迭香",
+            "新迷迭香2":"新生迷迭香",
+            "新迷迭香3":"新生迷迭香",
+            "新SP陈":"新SP陈",
+            "瓦伦泰":"瓦伦泰",
+            "易":"易",
+            "无前吕布_prefix": "无前",
+            "无前吕布1_prefix": "无前",
+            "无前吕布":"无前吕布",
+            "无前吕布1":"无前吕布",
+            "颉":"颉",
+            "颉1":"颉",
+            "颉2":"颉",
+            "颉3":"颉",
+            "新蓝染惣右介":"新蓝染惣右介",
+            "pucci_enrico": "恩里克·普奇",
+            "pucci_enrico_crescent": "恩里克·普奇",
+            "pucci_enrico_heaven": "恩里克·普奇",
+            "谋岁望_prefix": "谋岁",
+            "谋岁望1_prefix": "谋岁",
+            "谋岁望":"谋岁望",
+            "谋岁望1":"谋岁望",
+            "SP塔露拉":"SP塔露拉",
+            "祀":"祀",
+            "祀1":"祀",
+            "祀2":"祀",
+            "祀3":"祀",
             "勿忘我":"勿忘我",
             "tengyun":"腾云",
             "zhanyi":"战意值",
@@ -80112,7 +84209,7 @@ var b = player.storage.暴武maxHp !== undefined ? player.storage.暴武maxHp : 
             "长青":"长青",
             "长青_info":"锁定技，当你为一名角色回复体力时，该角色获得一个“耕地”标记，拥有此标记的角色与其他角色计算距离-y（y为其“耕地”标记数量），且每隔x个回合回复一点体力并获得一点护甲（x为8-y且至少为1），其受到超过1点的伤害时，此伤害减z%（z为y*10，且最多为30，减少的伤害向上取整。）",
             "天时":"天时",
-            "天时_info":"锁定技，游戏开始/当你进入游戏/你的回合开始时，若场上有三名势力相同的角色，你可以令任意名角色摸一张牌；若场上有三名势力均不同的角色，你可以令任意名角色增加一点体力上限（不可叠加）；若场上的岁武将（年、夕、令、重岳、黍、余、望）数量大于等于4，则所有岁武将回合内的第一张杀没有次数和距离限制。",
+            "天时_info":"锁定技，游戏开始/当你进入游戏/你的回合开始时，若场上有三名势力相同的角色，你可以令任意名角色摸一张牌；若场上有三名势力均不同的角色，你可以令任意名角色增加一点体力上限（不可叠加）；若场上的岁势力武将数量大于等于4，则所有岁武将回合内的第一张杀没有次数和距离限制。",
            "枯荣":"枯荣",
            "枯荣_info":"出牌阶段限一次，若场上有角色的“耕地”标记大于等于2，你可以令这些角色移去一个“耕地”标记，然后你摸x张牌，并且场上所有未拥有“耕地”标记的其他角色非锁定技失效x个回合。（x为你此次发动技能所移去的标记数量）",
            "秽土之躯":"秽土之躯",
@@ -80418,11 +84515,11 @@ var b = player.storage.暴武maxHp !== undefined ? player.storage.暴武maxHp : 
            "闲云":"闲云",
            "闲云_info":"一名角色的回合结束时，你可以令其选择是否弃置一张红色牌令你回复一点体力并摸一张牌，然后你可以弃置一张黑色牌使其获得相同效果。",
            "做东":"做东",
-           "做东_info":"出牌阶段限1次，你可以获得一点护甲并选择一名其他角色，直到你的下个回合开始前，其使用牌只能指定你与其为目标，只能对你与其造成伤害。",
+           "做东_info":"出牌阶段限1次，你可以弃置两张牌并获得一点护甲，然后选择一名其他角色，直到你的下个回合开始前，其使用牌只能指定你与其为目标，只能对你与其造成伤害。",
            "乾坤":"乾坤",
            "乾坤_info":"限定技，出牌阶段，你可以弃置四张花色不同的牌，选择至多四名角色，这些角色获得一张【火杀】和一张【火攻】且获得技能【灶火】。",
            "灶火":"灶火",
-           "灶火_info":"锁定技，你造成火焰伤害时获得一张【火杀】和【火攻】，且目标进入<a class='cl_ranshao' onclick=\"javascript:window.cl_ranshao();\">燃烧</a>状态，你免疫<a class='cl_ranshao' onclick=\"javascript:window.cl_ranshao();\">燃烧</a>状态带来的影响。",
+           "灶火_info":"锁定技，你造成火焰伤害时获得一张【火杀】和【火攻】，且目标增加一层<a class='cl_ranshao' onclick=\"javascript:window.cl_ranshao();\">燃烧</a>，你免疫<a class='cl_ranshao' onclick=\"javascript:window.cl_ranshao();\">燃烧</a>状态带来的影响。",
            "血脉相连":"血脉相连",
            "血脉相连_info":"锁定技，你在场时，场上一名魏势力角色受到伤害时，所有其他魏势力角色也受到一点伤害；场上一名魏势力角色回复体力时，所有其他魏势力角色也回复一点体力。",
            "肉斩骨断":"肉斩骨断",
@@ -80617,7 +84714,7 @@ var b = player.storage.暴武maxHp !== undefined ? player.storage.暴武maxHp : 
            "J迷迭香":"迷迭香",
            "J迷迭香_info":`【超感】<br>锁定技，你攻击范围内的其他角色在其回合结束时明置所有手牌。<br>${get.poptip("结晶入幻_faq")}：保留原有技能效果，此结晶卡返回结晶库时升格为${get.poptip('J勿忘我')}<br><li>入幻条件：此结晶卡与${get.poptip("J潘多拉")}一起被投影`,
            "J天途":"天途",
-           "J天途_info":"你的锦囊牌均视为【杀】，你使用【杀】指定目标时，若目标的手牌数大于你，你选择一项：1.目标摸一张牌，你摸两张牌。2.你弃置一张牌并弃置目标一张牌",
+           "J天途_info":"你使用【杀】指定目标时，若目标的手牌数大于你，你选择一项：1.目标摸一张牌，你摸两张牌。2.你弃置一张牌并弃置目标一张牌",
            "J拓拉":"拓拉",
            "J拓拉_info":"【天途】<br>你的锦囊牌均视为【杀】，你使用【杀】指定目标时，若目标的手牌数大于你，你选择一项：1.目标摸一张牌，你摸两张牌。2.你弃置一张牌并弃置目标一张牌",
            "J卡拉":"卡拉",
@@ -81060,7 +85157,7 @@ var b = player.storage.暴武maxHp !== undefined ? player.storage.暴武maxHp : 
              "凋零赐福":"凋零赐福",
              "凋零赐福_info":"你的黑色牌造成伤害时，你可以令目标获得持续3回合Lv1的<a class='cl_diaowang' onclick=\"javascript:window.cl_diaowangbaofa();\">凋亡爆发</a>状态，若目标已经处于<a class='cl_diaowang' onclick=\"javascript:window.cl_diaowangbaofa();\">凋亡爆发</a>状态，你流失一点体力令其解除<a class='cl_diaowang' onclick=\"javascript:window.cl_diaowangbaofa();\">凋亡爆发</a>状态（视为因持续时间结束而消散）。",
              "凋灵护盾":"凋灵护盾",
-             "凋灵护盾_info":"锁定技，你体力低于一半时，①你免疫非卡牌伤害和与你距离大于1的角色造成的伤害。②你受到伤害前，若伤害来源处于凋亡爆发状态，则令其凋亡爆发的持续时间+2并获得其区域内所有黑色牌。",
+             "凋灵护盾_info":"锁定技，你体力低于一半时，①你免疫非卡牌伤害和与你距离大于1的角色造成的伤害。②你受到伤害前，若伤害来源处于<a class='cl_diaowang' onclick=\"javascript:window.cl_diaowangbaofa();\">凋亡爆发</a>状态，则令其<a class='cl_diaowang' onclick=\"javascript:window.cl_diaowangbaofa();\">凋亡爆发</a>的持续时间+2并获得其区域内所有黑色牌。",
              "凋亡收割":"凋亡收割",
              "凋亡收割_info":"每轮限1次，当其他角色的体力/体力上限/<a class='cl_soul' onclick=\"javascript:window.cl_soulhp();\">灵魂体力</a>/<a class='cl_soul' onclick=\"javascript:window.cl_soulhp();\">灵魂体力</a>上限变为1时，你可以视为对其使用一张无距离限制的杀，此杀无视防具且附加一点<a class='cl_soul' onclick=\"javascript:window.cl_souldamage();\">灵魂伤害</a>。",             
             "精神逆构":"精神逆构",
@@ -81361,7 +85458,7 @@ var b = player.storage.暴武maxHp !== undefined ? player.storage.暴武maxHp : 
             "寒鹿冰刺":"寒鹿冰刺",
             "寒鹿冰刺_info":`出牌阶段限1次，你可以弃置任意张牌使等量名其他角色陷入持续2回合的<a class='cl_hanleng' onclick=\"javascript:window.cl_hanleng();\">寒冷</a>，若你以此法弃置的牌数不低于3，则改为持续3回合。`,
             "水灵之力":"水灵之力",
-            "水灵之力_info":`锁定技，你的【杀】均视为【冰杀】，你造成冰属性伤害时为对方附加持续2回合的<a class='cl_hanleng' onclick=\"javascript:window.cl_hanleng();\">寒冷</a>。`,
+            "水灵之力_info":`锁定技，你的黑色【杀】均视为【冰杀】，你造成冰属性伤害时为对方附加持续2回合的<a class='cl_hanleng' onclick=\"javascript:window.cl_hanleng();\">寒冷</a>。`,
             "蛮熊震怒":"蛮熊震怒",
             "蛮熊震怒_info":`出牌阶段限1次，你可以将两张♠️牌当做一张【南蛮入侵】使用，此【南蛮入侵】的伤害为你的已损失体力值。`,
             "土灵之力":"土灵之力",
@@ -81542,13 +85639,13 @@ var b = player.storage.暴武maxHp !== undefined ? player.storage.暴武maxHp : 
             qizhou_qiaoshou_info: '锁定技，你弃置其他角色的牌时，额外弃置其一张牌。',
 
             qizhou_fenghuo: '丰获之福',
-            qizhou_fenghuo_info: '锁定技，你获得手牌后，有50%的概率额外摸一张牌。',
+            qizhou_fenghuo_info: '锁定技，你获得手牌后，有x%的概率额外摸一张牌。（x为你当前体力值）',
 
             qizhou_boshi: '博识之福',
             qizhou_boshi_info: '出牌阶段限1次，你可以弃置任意张锦囊牌，然后随机获得等量的锦囊牌。',
 
             qizhou_fumo: '附魔之福',
-            qizhou_fumo_info: '锁定技，你使用基本牌时，有50%的概率不消耗该牌。',
+            qizhou_fumo_info: '锁定技，你使用基本牌时，有0%的概率不消耗该牌。',
 
             qizhou_qiyu: '奇遇之福',
             qizhou_qiyu_info: '锁定技，其他角色的摸牌阶段开始时，你摸一张牌并获得一张武器牌。',
@@ -81559,7 +85656,7 @@ var b = player.storage.暴武maxHp !== undefined ? player.storage.暴武maxHp : 
             qizhou_zaowu: '造物之福',
             qizhou_zaowu_info: '锁定技，你进入游戏时，获得两个额外的武器栏。',
             "歼灭战术装备": "歼灭战术装备",
-            "歼灭战术装备_info": `此牌存在你装备区时，你的护甲无效且无法再增加护甲，你的手牌上限和防御距离+1。此牌离开你装备区时，你摸一张牌。`,
+            "歼灭战术装备_info": `此牌存在你装备区时，你的护甲无效且无法再增加护甲，你的手牌上限和防御距离+1（防御距离至多叠加3次）。此牌离开你装备区时，你摸一张牌。`,
             "心绪力场": "心绪力场",
             "心绪力场_info": `锁定技，<br>①游戏开始/你进入游戏时，将五张${get.poptip('歼灭战术装备')}分别置入你的五个装备栏。<br>②每轮开始时，你获得弃牌堆所有的${get.poptip('歼灭战术装备')}并按上述顺序优先级置入对应的装备栏。`,
             "投射": "投射",
@@ -81570,6 +85667,117 @@ var b = player.storage.暴武maxHp !== undefined ? player.storage.暴武maxHp : 
             "思链_info": `出牌阶段限1次，你可以将场上一张${get.poptip('歼灭战术装备')}置入一名角色的空闲装备栏。`,
             "思维崩毁": "思维崩毁",
             "思维崩毁_info": `锁定技，你受到伤害时，若伤害来源的X高于你的X，你流失一点体力并弃置场上所有装备牌，然后本回合你所有技能失效。（X为体力值*2+手牌数）`,
+            "D4C": "D4C",
+            "D4C_info": `锁定技，每轮限1次，你进入濒死状态时，将体力回复至上限并重置武将牌、解除自身所有异常状态，然后你弃置区域内所有牌并摸两张牌。`,
+            "平行世界": "平行世界",
+            "平行世界_info": `锁定技，一名角色不以此法摸牌后，其可以摸一张牌并称为“平行世界”，若“平行世界”与原先摸的牌中存在同名牌，那张同名牌和这张牌被销毁，其受到一点无来源伤害，然后你获得一个“遗体”标记，当你的“遗体”标记不小于9时，你获得技能${get.poptip('爱之列车')}。`,
+            "爱之列车": "爱之列车",
+            "爱之列车_info": `你受到伤害时可以进行一次判定，若结果为红色，此伤害随机转移给一名其他角色。`,
+            "晦明": "晦明",
+            "晦明_info":"转换技，出牌阶段限1次，你可以：阴、回复1点体力；阳、摸一张牌。你对【晦明】阴阳状态与你不同的角色造成的伤害+1，对与你相同的角色造成的伤害-1。",
+            "相合": "相合",
+            "相合_info":"转换技，游戏开始时，你令所有角色获得技能【晦明】。出牌阶段限1次，你可以选择一名角色的一个转换技：阴、令其横置；阳、视为对其使用一张【火攻】。然后你选择的那个转换技阴阳状态更改。",
+            "离聚": "离聚",
+            "离聚_info":"转换技，出牌阶段限1次，若你的手牌中黑色牌与红色牌的数量不相同，你可以：阴、获得数量低的那种颜色的牌；阳、弃置数量高的那种颜色的牌。直至手牌中黑色牌与红色牌数量相同。若你获得/失去的是黑色/红色牌，你流失1点体力。",
+            "化易": "化易",
+            "化易_info":"转换技，出牌阶段限1次，你可以弃置一张黑色牌和一张红色牌：阴、对一名角色造成1点伤害；阳、令一名角色回复1点体力。",
+            "夺炁": "夺炁",
+            "夺炁_info":"①你的初始手牌和获得的牌均称为“炁”。②每局游戏限1次，一名角色的回合开始时，你可以从牌堆中获得一张牌面信息中含有【杀】的牌（此法获得的牌无次数限制）并在其回合结束时执行一个不能使用延时锦囊牌的出牌阶段，若如此做，你本回合受到的伤害+1。",
+            "无前无双": "无双",
+            "无前无双_info":"锁定技，你的【决斗】/【杀】需要两张【杀】/【闪】才能响应，若对方没有打出【杀】/【闪】，则此牌伤害+1。",
+            "无前无谋": "无谋",
+            "无前无谋_info": `锁定技，你的武器栏和坐骑栏恒定为${get.poptip('无双方天戟')}和${get.poptip('嘶风赤兔马')}，你使用除【决斗】外的锦囊牌时流失一点体力并弃置两张牌，你的手牌上限+X（X为你的已损伤体力）`,
+            "无双方天戟": "无双方天戟",
+            "无双方天戟_info": `锁定技，你无视防具，你使用【杀】时，若此【杀】为你最后一张手牌，可以额外指定两个目标。`,
+            "嘶风赤兔马": "嘶风赤兔马",
+            "嘶风赤兔马_info": `此牌同时占据进攻马和防御马两个栏位，你与其他角色计算距离-2，其他角色与你计算距离+1。你每回合首次使用杀时，若此杀为红色，则伤害+1；若为转化牌，则不可响应`,
+            "骁武": "骁武",
+            "骁武_info": `锁定技，每回合限3次，你造成伤害后，你的${get.poptip('夺炁')}②效果视为未发动过且从弃牌堆、牌堆、场上角色的区域内中各获得一张“炁”`,
+            "无前神愤": "神愤",
+            "无前神愤_info": `出牌阶段限1次，你可以弃置四张牌，这四张牌必须满足以下条件：<br>1.包含♥️、♣️、♦️、♠️四种花色。<br>2.包含基本牌、装备牌，普通锦囊牌、延时锦囊牌四种类型。<br>若如此做，你流失2点体力并翻面，然后弃置所有其他角色区域内所有牌，再对这些角色造成3点伤害。`,
+            "书刀": "书刀",
+            "书刀_info": "出牌阶段限当前游戏轮数次，你可以宣言一种本局游戏未选择过的牌名称之为“谶”，然后你为“谶”选择创造/销毁其中一种属性并置于一名本回合未选择过的角色的武将牌上，使其拥有以下效果：<br>●销毁：手牌中所有X从游戏中销毁，你获得X时改为随机从牌堆中获得一张其他牌名的牌，你使用虚拟或转化的X无效，其他角色使用X指定你时，无效之并移除此“谶”。（X为与此“谶”牌名相同的牌）<br>●创造：你的牌只能视为此“谶”使用或打出，其他角色使用牌指定你时，那张牌的改为此“谶”，你使用2张牌或被2张牌指定为目标后，移除此“谶”<br>拥有“谶”的角色回合开始时，其可以将自己一个技能（销毁）/一点体力上限（创造）与“谶”中的牌交换，若如此做，本局游戏内该角色获得以下效果：回合结束时必须将一个技能置于武将牌上称之为“谶”",
+      "见闻": "见闻",
+      "见闻_info": `锁定技，回合开始时，你回收场上所有“谶”并全部销毁，若回收的是牌名，则此牌名视为${get.poptip('书刀')}未选择过，然后你销毁游戏中所有此牌名的牌并记录之（销毁）/创造10张此牌名的牌加入牌堆。若回收的是技能/体力上限，你获得之。`,
+      "撰史": "撰史",
+      "撰史_info": `每回合限X次，你可以将任意张字数之和不小于${get.poptip('见闻')}记录牌的一种牌名字数的牌当那张牌使用或打出。（X为你【见闻】记录的牌数）`,
+            "新雷吼炮": "雷吼炮",
+            "新雷吼炮_info": "出牌阶段开始时，你可以弃置一张带“雷电伤害”标签的牌，对一名其他角色造成一点雷电伤害并附加2层<a class='cl_mabi' onclick=\"javascript:window.cl_mabi();\">麻痹</a>，若如此做，你跳过此出牌阶段和弃牌阶段。",
+            "新镜花水月": "镜花水月",
+            "新镜花水月_info": "每3轮限1次，其他角色回合开始时，你可以发动此技能（发动时其他角色不可见），本回合内你受到伤害时，免疫此伤害并结束其出牌阶段，然后你立即执行一个出牌阶段且此技能冷却时间重置。若你没有受到伤害，你于回合结束时弃置所有手牌。",
+           "新黑棺封杀": "黑棺封杀",
+           "新黑棺封杀_info": "蓄力技（1/12），瞬发技，当你受到或者造成伤害后，获得1蓄力点。你可以消耗4蓄力点选择一名其他角色，令其本回合非锁定技失效并对其造成一点伤害，若其处于出牌阶段内，结束其出牌阶段。",
+           "新崩玉融合": "崩玉融合",
+           "新崩玉融合_info": `蓄力技（0/12），出牌阶段，你可以消耗12蓄力点，对所有其他角色造成一点伤害，当你累积使用3次此技能后，你将武将牌替换为${get.poptip({
+        id: "界蓝染惣右介",
+        type: "character",
+        dialog: "characterDialog",
+    })}`,
+         "pucci_miyu": "密语",
+	     "pucci_miyu_info":"锁定技。游戏开始时，你获得1枚「密语」标记。你的每个准备阶段开始时和任意角色濒死时，你获得3枚「密语」标记。当你获得第14枚「密语」标记时，升级为「新月」。",
+	      "pucci_canaveral": "卡纳维拉尔角",
+	      "pucci_canaveral_info":"觉醒技。若游戏轮数不小于场上角色数+2，且你处于濒死状态，你将体力回复至体力上限，然后升级为「天堂制造」。",
+		"pucci_baishe_qudie": "白蛇·抽碟",
+	    "pucci_baishe_qudie_info":"当你造成伤害时，你可以防止此伤害，然后令受伤角色的所有非锁定技失效，直到其下个弃牌阶段结束。",
+        "pucci_baishe_quyi": "白蛇·抽忆",
+	    "pucci_baishe_quyi_info":"当你受到伤害后，你可以令伤害来源随机选择两张手牌，这些牌直到其下个弃牌阶段结束前不能使用或打出。",
+	    "pucci_baishe_quyi_seal": "抽忆",
+	    "pucci_baishe_qudie_seal":"抽忆",
+	    "pucci_baishe_quyi_seal_info": "这些牌不能使用或打出，直到其下个弃牌阶段结束。",
+        "pucci_crescent_gravity": "新月·重力反转",
+	    "pucci_crescent_gravity_info":"锁定技。其他角色计算与你的距离时，将距离+1视为-1，将距离-1视为+1。",
+        "pucci_crescent_biaoji": "新月·标记",
+	    "pucci_crescent_biaoji_info":"当你指定其他角色为牌的目标时，直到你的下轮弃牌阶段结束，你计算与该角色的距离-1，该角色计算与你的距离+1。此+1不受【重力反转】影响。",
+	   "pucci_crescent_lache": "新月·拉扯",
+	   "pucci_crescent_lache_info":"当你造成伤害后，令受伤角色获得1枚「重力」标记。当一名角色的「重力」标记达到3枚时，你移去其所有「重力」标记，然后令其翻面。",
+	   "pucci_gravity":"重力",
+	   "pucci_heaven_time": "时间加速",
+	   "pucci_heaven_time_info":"锁定技。其他角色的弃牌阶段结束时，你进行一次判定；若结果为红色，你获得一个额外回合。锁定技，你跳过判定阶段和弃牌阶段。",
+	   "pucci_heaven_final": "时间加速·终",
+       "pucci_heaven_final_info":"限定技。出牌阶段，你可以移去所有「密语」标记，然后选择一名其他角色。令其进行X/2次判定（X为你移去的「密语」标记数，向下取整）。每次判定：若结果为红色，其失去1点体力；若结果为黑色，其弃置一张牌。然后你翻面。",
+            "pucci_heaven_time_skip": "时间加速",
+            "pucci_crescent_biaoji_target": "标记",
+            "pucci_crescent_biaoji_self": "标记",
+            "pucci_baishe_quyi_seal": "抽忆",
+            "pucci_heaven_time": "时间加速",
+            "棋劫":"棋劫",
+            "棋劫_info":`锁定技，①游戏开始时，你对所有角色发动一次只有一选项的${get.poptip('对弈')}的①效果。当场上的${get.poptip('棋劫_faq')}大于等于4且你武将牌上有“黑子”时，你处于<a class='cl_wudi' onclick=\"javascript:window.cl_wudi();\">无敌</a>状态；当场上没有“黑子”时，你死亡。②你可以将场上所有“黑子”如手牌般使用或打出。`,
+            "棋劫_faq":"黑目差",
+            "棋劫_faq_info":"黑子的数量减去白子的数量。",
+            "棋劫_shadow_tag":"棋劫",
+            "对弈":"对弈",
+            "对弈_info":`①一名角色回合开始时，你令其选择一项：1.将一张黑色牌置于其武将牌上称为“黑子”，否则其将牌堆顶两张牌置于武将牌上为“黑子”。2.流失一点体力并将一张红色牌置于一名角色的武将牌上为“白子”，然后摸一张牌<br>②其他角色出牌阶段限1次，其可以与你进行一次拼点，若你赢，你将点数大的牌置于其武将牌称为“黑子”；若你输，其将这两张牌置于一名角色的武将牌上称为“白子”。（可以将两张分别置于不同的角色上）`,
+            "失气":"失气",
+            "失气_info":`锁定技，“黑子”均视为黑色牌，“白子”均视为红色牌，当一枚棋子落下或失去后，对那名武将进行一次${get.poptip('提子_faq')}`,
+            "失气_faq":"失气",
+            "失气_faq_info":"所有技能失效，回合结束时流失一点体力。",
+            "提子_faq":"提子",
+            "提子_faq_info":`<li>“黑子”落下或失去后：若该武将上的${get.poptip('棋劫_faq')}大于等于4且不处于${get.poptip('失气_faq')}状态，移除其武将牌上所有“白子”并令其${get.poptip('失气_faq')}直至其${get.poptip('棋劫_faq')}小于4。<br><li>“白子”落下或失去后：若该武将上的${get.poptip('棋劫_faq')}小于等于-4，移除其武将牌上所有“黑子”`,
+            "我即火焰":"我即火焰",
+            "我即火焰_info":`锁定技，你的牌均附带火属性，你造成伤害前，该伤害改为火焰伤害且对方陷入<a class='cl_ranshao' onclick=\"javascript:window.cl_ranshao();\">燃烧</a>状态，你回复伤害量5%的体力。若对方已经处于<a class='cl_ranshao' onclick=\"javascript:window.cl_ranshao();\">燃烧</a>状态，则令其<a class='cl_ranshao' onclick=\"javascript:window.cl_ranshao();\">燃烧</a>层数+1。若对方<a class='cl_ranshao' onclick=\"javascript:window.cl_ranshao();\">燃烧</a>层数已满，此伤害+2且改为${get.poptip('绝毁伤害_faq')}，然后对方解除<a class='cl_ranshao' onclick=\"javascript:window.cl_ranshao();\">燃烧</a>。`,
+            "阂断骤雪":"阂断骤雪",
+            "阂断骤雪_info":`锁定技，蓄力技（3/5），每3个回合你获得1蓄力点。你受到伤害时，消耗1蓄力点令此伤害-90%并对伤害来源造成1点伤害。然后接下来5回合内，你造成与受到的伤害+0.2/-0.2（可叠加）`,
+            "日冕重烈":"日冕重烈",
+            "日冕重烈_info":`限定技，出牌阶段，你可以选择两名其他角色并选择逆时针/顺时针结算，你进入持续5回合的${get.poptip('日冕状态_faq')}状态。`,
+            "日冕状态_faq":"日冕",
+            "日冕状态_faq_info":`无法使用或打出任何手牌，任意角色回合结束时，视为对你选择的角色使用一张火【杀】，若你选择的角色死亡，效果转移至你选择的结算方向上的下一名角色，该状态即将结束时，你可以${get.poptip('状态过载_faq')}此状态，${get.poptip('状态过载_faq')}下此状态的使用火【杀】改为造成一点火焰伤害。`,
+            "寒冷附着_faq": "<font color=#8EFFFF>寒冷附着</font>",
+            "寒冷附着_faq_info": "下次受到属性伤害时改为冰属性伤害且陷入持续2回合的<a class='cl_hanleng' onclick=\"javascript:window.cl_hanleng();\">寒冷</a>",
+            "灼热附着_faq": "<font color=#FF6309>灼热附着</font>",
+            "灼热附着_faq_info": "下次受到属性伤害时改为火属性伤害且陷入<a class='cl_ranshao' onclick=\"javascript:window.cl_ranshao();\">燃烧</a>",
+            "麻痹附着_faq": "<font color=#007362>麻痹附着</font>",
+            "麻痹附着_faq_info": "下次受到属性伤害时改为雷属性伤害且获得2层<a class='cl_mabi' onclick=\"javascript:window.cl_mabi();\">麻痹</a>",
+            "寒冷附着": "",
+            "寒冷附着_info": "",
+            "灼热附着": "",
+            "灼热附着_info": "",
+            "麻痹附着": "",
+            "麻痹附着_info": "",
+            "状态过载_faq":"过载",
+            "状态过载_faq_info":`流失一点体力令对应状态的持续回合+1。`,
+            "谶": "谶",
+            "谶_info": "",
+            "夺炁_card":"不计入次数",
             "暴武_skill":"",
             "暴武_skill_info":"",
             "母神压迫":"",
@@ -81766,7 +85974,7 @@ var b = player.storage.暴武maxHp !== undefined ? player.storage.暴武maxHp : 
   };
     if(lib.device||lib.node){
         //比赛将池
-        game.bisaijiangchi=["SP哥莫拉","龙骑士黑魔术少女","界黑岩射手","拉弥亚","巴图","SP尼克","传承艾瑞珂","提丰","界华法琳","黍","左乐","玛恩纳","瑕光","仙人·漩涡鸣人","霞露零","月亮伊布","火神蛾","杨戬","Herobrine","特莉波卡","雷吉奇卡斯","乌尔比安","源·天将士","蕾缪安","SP惊蛰","SP星熊","无敌","伏妖","法纳斯","望","新SP陈","耶芙娜","SP傀影","刻俄柏","SP推进之王","cl_关银屏","cl_吕玲绮","SP神荀彧","cl_神赵云","cl_孙策","璀璨圣龙","夜刀神十香","诱宵美九","镜野七罪","本条二亚","魔科比","慢直升机","凋灵","塑心","潘多拉","SP史尔特尔","山中队员","庄方宜","雷德","魔赵云","嗔高览","骑拉帝纳-别种形态","魔沙福林","疑麦克斯","女帝","昆仑","无限未来","疑巴顿","小叶子","星熊","余","幸福蛋","cl_神钟会","卡拉","洛世琦","SP提丰","疾光玛恩纳","提雷克","兰德斯","罪鸽子","孙悟空","传承赵云","觉醒骑士","休比","猪猪侠","露西亚·逆冕","红莲末炎","新迷迭香","qizhoujiezhi"];
+        game.bisaijiangchi=["SP哥莫拉","龙骑士黑魔术少女","界黑岩射手","拉弥亚","巴图","SP尼克","传承艾瑞珂","提丰","界华法琳","黍","左乐","玛恩纳","瑕光","仙人·漩涡鸣人","霞露零","月亮伊布","火神蛾","杨戬","Herobrine","特莉波卡","雷吉奇卡斯","乌尔比安","源·天将士","蕾缪安","SP惊蛰","SP星熊","无敌","伏妖","法纳斯","望","新SP陈","耶芙娜","SP傀影","刻俄柏","SP推进之王","cl_关银屏","cl_吕玲绮","SP神荀彧","cl_神赵云","cl_孙策","璀璨圣龙","夜刀神十香","诱宵美九","镜野七罪","本条二亚","魔科比","慢直升机","凋灵","塑心","潘多拉","SP史尔特尔","山中队员","庄方宜","雷德","魔赵云","嗔高览","骑拉帝纳-别种形态","魔沙福林","疑麦克斯","女帝","昆仑","无限未来","疑巴顿","小叶子","星熊","余","幸福蛋","cl_神钟会","卡拉","洛世琦","SP提丰","疾光玛恩纳","提雷克","兰德斯","孙悟空","传承赵云","觉醒骑士","休比","猪猪侠","露西亚·逆冕","红莲末炎","新迷迭香","qizhoujiezhi","易","瓦伦泰","无前吕布","颉","新蓝染惣右介","pucci_enrico","谋岁望","苍响"];
         for(var name in 错乱时空.character){
             if(!错乱时空.character[name][4])错乱时空.character[name][4]=[];
             var currentSkinIndex = 0;
@@ -82595,7 +86803,6 @@ if (item) {
 });
 lib.config.all.characters.push("错乱时空");
 if(!lib.config.characters.includes("错乱时空")){lib.config.characters.push("错乱时空");}lib.translate['错乱时空'+'_character_config'] = '错乱时空';
-
 //导入角色完成
 
   game.import('card',function(){
@@ -85272,6 +89479,92 @@ if(!lib.config.characters.includes("错乱时空")){lib.config.characters.push("
         },
         toself: true,
       },
+             "无双方天戟":{
+                image:"ext:错乱时空/无双方天戟.jpg",
+                fullskin:true,
+                type:"equip",
+                subtype:"equip1",
+                distance:{
+                    attackFrom:-4,
+                },
+                ai:{
+                    basic:{
+                equipValue:35,
+                    },
+                },
+                skills:["无双方天戟"],
+            },
+            "嘶风赤兔马":{
+    image:"ext:错乱时空/嘶风赤兔马.jpg",
+    fullskin: true,
+    type: "equip",
+    subtype: "equip6",
+    subtypes: ["equip3","equip4"],
+    nomod: true,
+    nopower: true,
+    distance: {
+        globalFrom: -2,
+        globalTo: 1,
+    },
+    skills:["嘶风赤兔马"],
+    ai: {
+        equipValue(card, player) {
+          if (player.countCards("e", { subtype: ["equip3", "equip4"] }) > 1) {
+            return 1;
+          }
+          return 7.2;
+        },
+        basic: {
+            equipValue: 7.2,
+            order: (card2, player) => {
+              const equipValue = get.equipValue(card2, player) / 20;
+              return player && player.hasSkillTag("reverseEquip") ? 8.5 - equipValue : 8 + equipValue;
+            },
+            useful: 2,
+            value: (card2, player, index, method) => {
+              if (!player.getCards("e").includes(card2) && !player.canEquip(card2, true)) {
+                return 0.01;
+              }
+              const info2 = get.info(card2), current = player.getEquip(info2.subtype), value = current && card2 != current && get.value(current, player);
+              let equipValue = info2.ai.equipValue || info2.ai.basic.equipValue;
+              if (typeof equipValue == "function") {
+                if (method == "raw") {
+                  return equipValue(card2, player);
+                }
+                if (method == "raw2") {
+                  return equipValue(card2, player) - value;
+                }
+                return Math.max(0.1, equipValue(card2, player) - value);
+              }
+              if (typeof equipValue != "number") {
+                equipValue = 0;
+              }
+              if (method == "raw") {
+                return equipValue;
+              }
+              if (method == "raw2") {
+                return equipValue - value;
+              }
+              return Math.max(0.1, equipValue - value);
+            },
+        },
+        result: {
+            target: (player, target, card2) => get.equipResult(player, target, card2),
+        },
+    },
+    enable: true,
+    selectTarget: -1,
+    filterTarget: (card2, player, target) => player == target && target.canEquip(card2, true),
+    modTarget: true,
+    allowMultiple: false,
+    async content(event) {
+        const { card, target } = event;
+        if (!card?.cards.some((card2) => get.position(card2, true) !== "o")) {
+          await target.equip(card);
+        }
+      },
+    toself: true,
+},
             "J格拉尼":{
                 audio:"ext:错乱时空/音频/J格拉尼.mp3",
                 image:"ext:错乱时空/格拉尼.jpg",
@@ -87385,7 +91678,7 @@ if(!lib.config.characters.includes("错乱时空")){lib.config.characters.push("
             "宇智波团扇":"宇智波团扇",
             "宇智波团扇_info":"此武器只能被“宇智波·斑”使用，每轮限一次，当你即将受到伤害时，你可以免疫此伤害并对伤害来源造成等量的伤害。",
             "如意金箍棒":"如意金箍棒",
-            "如意金箍棒_info":"此武器只能被“孙悟空”使用，出牌阶段限一次，你可以弃置一张不是“如果金箍棒”的装备牌，然后“如意金箍棒”永久获得那张装备牌的效果；若那张装备牌没有效果，则你获得一个“变”标记。",
+            "如意金箍棒_info":"此武器只能被“孙悟空”使用，出牌阶段限一次，你可以弃置一张不是“如意金箍棒”的装备牌，然后“如意金箍棒”永久获得那张装备牌的效果；若那张装备牌没有效果，则你获得一个“变”标记。",
             "棋子":"棋子",
             "棋子_info":"此牌不计入手牌上限，存在你手牌区时你手牌上限-1，若你有技能【铸子】则改为+1。",    
             "达贡的黄金":"达贡的黄金",
@@ -88016,7 +92309,7 @@ var 炼金术={
                 gl_mp: {
                    cl_lianjin:2,
                 },
-				gl_material_info: '【铜块】*1+装备牌*1',
+				gl_material_info: '【铜块】*1+火焰伤害牌*1',
 				gl_material: [{
 					filter: function(card) {
 						return get.name(card)=="铜块";
@@ -88826,7 +93119,7 @@ var 法术={
             if(get.color(card)=='red') return -4;
             return 0;
             });
-             if(color=="red")target.addSkill("燃烧");
+             if(color=="red")target.cl_ranshao(player);
             }
         },
                 fullskin:true,
@@ -89743,7 +94036,7 @@ var 法术={
             if(get.color(card)=='red') return -4;
             return 0;
             });
-             if(color=="red")target.addSkill("燃烧");
+             if(color=="red")target.cl_ranshao(player);
             }
         },
                 fullskin:true,
@@ -90271,8 +94564,8 @@ lib.gl_custom.triggerUp.push('法术');
                     Ac:["推进之王","傀影","江户川柯南","艾雅法拉","宇智波·斑","W","华法琳","夜莺","玫兰莎","初雪","银灰","炎客","旗木卡卡西","帕路奇犽","绿巨人","帝牙卢卡","大筒木辉夜","钢铁侠","金刚狼","熊大熊二","团子","美国队长","喜羊羊","白起","界天宝","艾瑞珂","塔娜","王·盖亚","半龙女仆·洗衣龙女","沙奈朵","光头强","霸王项羽","天宝","黑虎阿福","库库鲁","拓拉","SP神荀彧"],
                     AAc:["死亡主宰","桐谷和人","德克萨斯","蜘蛛侠","Herobrine","魔神修尔","桑杰","阿瑞斯","谜拟Q","神张角","山中队员"],
                     Sc:["能天使","星熊","斯卡蒂","蓝染惣右介","怪盗基德","格拉尼","王·雷伊","史尔特尔","阿尔宙斯","陈","琦玉","孙悟空","王·卡修斯","小智","界喜羊羊","幸福蛋","米龙","李狗蛋","冰伊布","阿勃梭鲁","星尘龙","狙射树枭","机械热核龙","薇薇安娜","胡地","红","杜小龙","王·布莱克","界江户川柯南","龙斯","吉里","黑岩射手","秽土斑",,"刺客首领","瑕光","幽灵鲨","cl_孙策","慢直升机","慢佐巴杨","对神兵器·肯扎特","孙胜男"],
-                    SSc:["赛文奥特曼","百慕拉","黑","圣灵谱尼","泥岩","神张飞","神马超","kuailong","破坏龙-甘多拉","白岩射手","迷迭香","老爹","龙骑士黑魔术少女","界黑岩射手","界帕路奇犽","拉弥亚","21号·XXI","巴图","SP尼克","传承塔娜","露西亚·深红囚影","夜刀神十香","氷芽川四糸乃","时崎狂三","五河琴里","夕弦&耶俱矢","诱宵美九","镜野七罪","鸢一折纸","萨米","界华法琳","杨戬","火神蛾","乌尔比安","cl_神赵云","星宫六喰","七实·芒星之迹","本条二亚","慢莱特兄弟","摆烂的猫","魔科比"],
-                    SSSc:["迪迦奥特曼","奥特曼","赫拉格","奈克洛兹玛","界史尔特尔","界蓝染惣右介","界夜莺","凯尔希","界琦玉","夕","界怪盗基德","SP临光","界孙悟空","界柒","霜星","界陈","界闪灵","界傀影","班基拉斯","重岳","吉普莉尔","成龙","界阿尔宙斯","曼达拉","达克莱伊","浊心斯卡蒂","SP德克萨斯","SP哥莫拉","令","年","SP金古桥","尼克","溺尸","小泉红子","界帝牙卢卡","传承艾瑞珂","提丰","界龙斯","菲尔","缪尔赛思","谋孙悟空","黍","左乐","霞露零","SP圣灵谱尼","cl_关银屏","莱希拉姆","捷克罗姆","月亮伊布","灵吉菩萨","特莉波卡","雷吉奇卡斯","阿米娅","SP阿尔宙斯","余","SP艾雷王","SP惊蛰","蕾缪安","摆烂的猫","SP星熊","柒","雷鸣","cl_袁绍","cl_黄盖","无敌","伏妖","法纳斯","女帝","昆仑","无限未来","诺雅","望","新SP陈"],
+                    SSc:["赛文奥特曼","百慕拉","黑","圣灵谱尼","泥岩","神张飞","神马超","kuailong","破坏龙-甘多拉","白岩射手","迷迭香","老爹","龙骑士黑魔术少女","界黑岩射手","界帕路奇犽","拉弥亚","21号·XXI","巴图","SP尼克","传承塔娜","露西亚·深红囚影","夜刀神十香","氷芽川四糸乃","时崎狂三","五河琴里","夕弦&耶俱矢","诱宵美九","镜野七罪","鸢一折纸","萨米","界华法琳","杨戬","火神蛾","乌尔比安","cl_神赵云","星宫六喰","七实·芒星之迹","本条二亚","慢莱特兄弟","魔科比"],
+                    SSSc:["迪迦奥特曼","奥特曼","赫拉格","奈克洛兹玛","界史尔特尔","界蓝染惣右介","界夜莺","凯尔希","界琦玉","夕","界怪盗基德","SP临光","界孙悟空","界柒","霜星","界陈","界闪灵","界傀影","班基拉斯","重岳","吉普莉尔","成龙","界阿尔宙斯","曼达拉","达克莱伊","浊心斯卡蒂","SP德克萨斯","SP哥莫拉","令","年","SP金古桥","尼克","溺尸","小泉红子","界帝牙卢卡","传承艾瑞珂","提丰","界龙斯","菲尔","缪尔赛思","谋孙悟空","黍","左乐","霞露零","SP圣灵谱尼","cl_关银屏","莱希拉姆","捷克罗姆","月亮伊布","灵吉菩萨","特莉波卡","雷吉奇卡斯","阿米娅","SP阿尔宙斯","余","SP艾雷王","SP惊蛰","蕾缪安","SP星熊","柒","雷鸣","cl_袁绍","cl_黄盖","无敌","伏妖","法纳斯","女帝","昆仑","无限未来","诺雅","望","新SP陈"],
                     advance:function(){//推进游戏
                          game.rare=1;
                          game.lieshashike=0;
