@@ -5446,21 +5446,6 @@ const CLSK_SHOP_CONFIG = {
             isOnSale: true
         },
         {
-            id: 'char_si',
-            name: '祀武将卡',
-            icon: 'extension/错乱时空/bagitem/item_si.png',
-            category: 'character',
-            price: [
-                { currency: 'item_jianghun', amount: 600 }
-            ],
-            limitType: 'forever',
-            limitCount: 6,
-            reward: {
-                'item_si': 1
-            },
-            isOnSale: true
-        },
-        {
             id: 'item_chaoshenhuodongsiliexukezhekou2',
             name: '【特殊】时空撕裂许可x10',
             icon: 'extension/错乱时空/bagitem/item_shikongsiliexuke.png',
@@ -9878,7 +9863,7 @@ Object.defineProperty(game, 'over', {
 	   '祀':{
 	       info:["female","cl_sui",3,["乘兴起笔","河山共影","成竹在胸","不许扫兴"],["des:生存能力：C，攻击强度：C+，辅助能力：S，杂耍能力：A+。<br>该武将可提升命座。<br><li>一命效果：该武将解锁。<br><li>二命效果：技能【乘兴起笔】效果提升。<br><li>三命效果：技能【河山共影】效果提升。<br><li>四命效果：该武将初始体力与上限+1。<br><li>五命效果：技能【成竹在胸】效果提升。<br><li>六命效果：技能【不许扫兴】效果提升。<br><li>当前命座："+`${lib.config.clsk_jswj.祀_mingzuo||0}`,"ext:错乱时空/祀.jpg"]],
 	       pack:'错乱时空',
-	       msg:'des:该武将暂未解锁，解锁条件：抽奖或商城',
+	       msg:'des:该武将暂未解锁，解锁条件：限定卡池抽取',
 	   },
 	};
 	var character=lib.clsk_jswj_character;
