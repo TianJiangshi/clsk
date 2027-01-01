@@ -3,6 +3,7 @@ import {
 } from './gelin/gelin.js';
 
 import upgrade from './upgrade.js';
+import { createStage } from './祀游龙/stage.js';
 
 game.import("extension",function(lib,game,ui,get,ai,_status){return {name:"错乱时空",content:function (config,pack){
    lib.config.show_rarity=true;
@@ -324,6 +325,22 @@ game.import("extension",function(lib,game,ui,get,ai,_status){return {name:"错�
 			 };
 		}
 },precontent:function (qs){
+    // 祀 · 游龙特效舞台（错乱时空·祀·游龙版 v1.4.1 导入包）
+    {
+        const clskSiDragonArt = "extension/错乱时空/祀游龙/art/";
+        const clskSiDragonStage = createStage({
+            url: lib.assetURL + clskSiDragonArt,
+            mode: () => "full",
+            previewSeat: () => "left",
+            volume: () => {
+                if (lib.config.background_audio === false) return 0;
+                return Math.min(1, Math.max(0, (lib.config.volumn_audio ?? 8) / 8)) * 0.82;
+            },
+            lite: () => !!lib.config.low_performance,
+        });
+        lib.clskSiInk = clskSiDragonStage;
+        lib.onover?.push(() => clskSiDragonStage.release());
+    }
     gelinPack(lib, game, ui, get, ai, _status,'错乱时空'); 
     lib.init.js(lib.assetURL + 'extension/错乱时空', 'update', function () { });
     lib.init.js(lib.assetURL + 'extension/错乱时空', 'tujian', function () { });
@@ -2913,6 +2930,49 @@ var bag = {
         img: 'extension/错乱时空/bagitem/item_chaoshenshenglong.png',
         stackMax:99 
     },
+    'item_si': {
+        name: '祀武将卡',
+        info: '使用后，解锁武将【祀】，若已解锁，则使其命座+1。若命座已满，获得400将魂和400时空碎片。',
+        type: 'consumables', 
+        canLay: true, 
+        rarity: 'mythic',
+        func: function(item){ 
+            if(lib.config.clsk_jswj.祀!=true){
+                lib.config.clsk_jswj.祀=true;
+                lib.config.clsk_jswj.祀_mingzuo=1;
+                game.saveConfig('clsk_jswj',lib.config.clsk_jswj);
+                lib.character["祀"]=lib.clsk_jswj_character["祀"].info;
+                lib.translate["祀"]="祀";
+                lib.characterTitle["祀"]="";
+            }else{
+                if(!lib.config.clsk_jswj.祀_mingzuo)lib.config.clsk_jswj.祀_mingzuo=1
+                if(lib.config.clsk_jswj.祀_mingzuo<6){
+                    lib.config.clsk_jswj.祀_mingzuo++;
+                    game.saveConfig('clsk_jswj',lib.config.clsk_jswj);
+                }else{
+                    game.clskGainItem('shikongsuipian',400);
+                    game.clskGainItem('item_jianghun',400);
+                }
+            }
+        },
+        img: 'extension/错乱时空/bagitem/item_si.png',
+        stackMax:99 
+    },
+    'wuqi_yuzhongshen': {
+        name: '玉中身',
+        info: '装备后，当你进入濒死状态时，你回复1点体力并摸两张牌；出牌阶段限2次，你可以对一名其他角色造成1点冰属性伤害并获得2个蓄力点。',
+        type: 'equip',
+        equipSlot: 'mainHand',
+        isTwoHanded: true,
+        canLay: false,
+        rarity: 'legendary',
+        price: 1000,
+        func: function(item){
+            game.clskShowCharacterSelectList(item);
+        },
+        img: 'extension/错乱时空/bagitem/wuqi_yuzhongshen.png',
+        stackMax: 1
+    },
     'wuqi_guzhou': {
         name: '孤舟',
         info: '装备后，体力与体力上限+3，出牌阶段限2次，你可以对一名其他角色造成一点雷电伤害并弃置其一张牌。',
@@ -2942,6 +3002,66 @@ var bag = {
         },
         img: 'extension/错乱时空/bagitem/wuqi_wangdeqipan.png',
         stackMax: 1 
+    },
+    'wuqi_duanmiao': {
+        name: '断秒',
+        info: '装备后，你的攻击范围+2。每回合限1次，当你使用【杀】造成伤害后，你可以弃置一张牌，将手牌摸至体力上限（至多摸三张）。',
+        type: 'equip',
+        equipSlot: 'mainHand',
+        isTwoHanded: false,
+        canLay: false,
+        rarity: 'rare',
+        price: 50,
+        func: function(item){
+            game.clskShowCharacterSelectList(item);
+        },
+        img: 'extension/错乱时空/bagitem/wuqi_duanmiao.png',
+        stackMax: 1
+    },
+    'wuqi_jinye': {
+        name: '烬夜',
+        info: '装备后，你的【杀】造成伤害时，若目标的手牌数不大于你，此伤害+1。每回合限1次，当你使用【杀】造成伤害后，你可以弃置一张黑色牌，令目标进入燃烧状态。',
+        type: 'equip',
+        equipSlot: 'mainHand',
+        isTwoHanded: true,
+        canLay: false,
+        rarity: 'rare',
+        price: 50,
+        func: function(item){
+            game.clskShowCharacterSelectList(item);
+        },
+        img: 'extension/错乱时空/bagitem/wuqi_jinye.png',
+        stackMax: 1
+    },
+    'wuqi_huixiang': {
+        name: '回响',
+        info: '装备后，每回合限1次，当你受到其他角色造成的伤害后，你可以弃置一张牌，对伤害来源造成1点同属性伤害。若你以此法弃置的牌为黑色，你回复1点体力。',
+        type: 'equip',
+        equipSlot: 'chest',
+        isTwoHanded: false,
+        canLay: false,
+        rarity: 'rare',
+        price: 50,
+        func: function(item){
+            game.clskShowCharacterSelectList(item);
+        },
+        img: 'extension/错乱时空/bagitem/wuqi_huixiang.png',
+        stackMax: 1
+    },
+    'wuqi_nilv': {
+        name: '逆旅',
+        info: '装备后，每轮限1次，当你失去最后的手牌后，你可以摸两张牌。若你的体力值不大于2，改为摸三张牌。',
+        type: 'equip',
+        equipSlot: 'treasure',
+        isTwoHanded: false,
+        canLay: false,
+        rarity: 'uncommon',
+        price: 15,
+        func: function(item){
+            game.clskShowCharacterSelectList(item);
+        },
+        img: 'extension/错乱时空/bagitem/wuqi_nilv.png',
+        stackMax: 1
     },
     'item_yifupuke': {
         name: '一副扑克',
@@ -4132,6 +4252,55 @@ const CLSK_LUCKY_FINAL_CONFIG = [
             { itemId: "wuqi_wangdeqipan", count: 1, weight: 30}
         ]
     },
+    {
+        id: "万物更新",
+        name: "万物更新",
+        openTimeRange: ["2027-01-01 00:00:00", "2027-01-15 23:59:59"],
+        cost: {
+            itemId: "item_shikongsiliexuke",
+            count: 1,
+        },
+        guarantee:{
+            times:300,
+            maxCount:1,
+        },
+        coverImg: "extension/错乱时空/万物更新.jpg",
+        pool: [
+            // 大奖：祀武将卡、玉中身
+            { itemId: "item_si", count: 1, weight: 5, isGuarantee: true },
+            { itemId: "wuqi_yuzhongshen", count: 1, weight: 5, isGuarantee: true },
+            // 本次新增的四件装备
+            { itemId: "wuqi_duanmiao", count: 1, weight: 120 },
+            { itemId: "wuqi_jinye", count: 1, weight: 120 },
+            { itemId: "wuqi_huixiang", count: 1, weight: 120 },
+            { itemId: "wuqi_nilv", count: 1, weight: 180 },
+            // 其他史诗及以下物品
+            { itemId: "item_chenqianyu", count: 1, weight: 30 },
+            { itemId: "item_jiemilong", count: 1, weight: 30 },
+            { itemId: "item_zhuangfangyi", count: 1, weight: 30 },
+            { itemId: "wuqi_cuicheng", count: 1, weight: 30 },
+            { itemId: "wuqi_caihuihuabi", count: 1, weight: 60 },
+            { itemId: "item_jianghun", count: 66, weight: 30 },
+            { itemId: "item_jianghun", count: 30, weight: 50 },
+            { itemId: "item_jianghun", count: 20, weight: 80 },
+            { itemId: "item_jianghun", count: 10, weight: 120 },
+            { itemId: "item_jianghun", count: 5, weight: 150 },
+            { itemId: "wuqi_bishou", count: 1, weight: 200 },
+            { itemId: "wuqi_pigehutui", count: 1, weight: 200 },
+            { itemId: "wuqi_guapimaozi", count: 1, weight: 200 },
+            { itemId: "wuqi_muzhiyuandun", count: 1, weight: 200 },
+            { itemId: "wuqi_dushe", count: 1, weight: 180 },
+            { itemId: "wuqi_xunbu", count: 1, weight: 180 },
+            { itemId: "wuqi_langchao", count: 1, weight: 180 },
+            { itemId: "wuqi_rouruanheisi", count: 1, weight: 180 },
+            { itemId: "wuqi_tiehutui", count: 1, weight: 120 },
+            { itemId: "wuqi_qinglongyuyi", count: 1, weight: 120 },
+            { itemId: "wuqi_benyue", count: 1, weight: 120 },
+            { itemId: "wuqi_qingnuanxixue", count: 1, weight: 120 },
+            { itemId: "wuqi_jingliangliannu", count: 1, weight: 120 },
+            { itemId: "wuqi_aixinzhiyi", count: 1, weight: 120 }
+        ]
+    }
 ];
 
 //奖池初始化配置
@@ -5082,6 +5251,19 @@ const CLSK_SHOP_CONFIG = {
             isOnSale: true
         },
         {
+            id: 'wuqi_yuzhongshen1',
+            name: '玉中身',
+            icon: 'extension/错乱时空/bagitem/wuqi_yuzhongshen.png',
+            category: 'equip',
+            price: [
+                { currency: 'shikongsuipian', amount: 10000 },
+            ],
+            limitType: 'forever',
+            limitCount: 1,
+            reward: { 'wuqi_yuzhongshen': 1 },
+            isOnSale: true
+        },
+        {
             id: 'item_hp_potion',
             name: '小型回复药水',
             icon: 'extension/错乱时空/bagitem/item_shuifuyaoshui.png',
@@ -5260,6 +5442,21 @@ const CLSK_SHOP_CONFIG = {
             limitCount: 2,
             reward: {
                 'item_chaoshenshenglong': 1
+            },
+            isOnSale: true
+        },
+        {
+            id: 'char_si',
+            name: '祀武将卡',
+            icon: 'extension/错乱时空/bagitem/item_si.png',
+            category: 'character',
+            price: [
+                { currency: 'item_jianghun', amount: 600 }
+            ],
+            limitType: 'forever',
+            limitCount: 6,
+            reward: {
+                'item_si': 1
             },
             isOnSale: true
         },
@@ -9678,6 +9875,11 @@ Object.defineProperty(game, 'over', {
 		   pack:'错乱时空',
 		   msg:'des:该武将暂未解锁，解锁条件：击败BOSS杀戮之塔',
 	   },
+	   '祀':{
+	       info:["female","cl_sui",3,["乘兴起笔","河山共影","成竹在胸","不许扫兴"],["des:生存能力：C，攻击强度：C+，辅助能力：S，杂耍能力：A+。<br>该武将可提升命座。<br><li>一命效果：该武将解锁。<br><li>二命效果：技能【乘兴起笔】效果提升。<br><li>三命效果：技能【河山共影】效果提升。<br><li>四命效果：该武将初始体力与上限+1。<br><li>五命效果：技能【成竹在胸】效果提升。<br><li>六命效果：技能【不许扫兴】效果提升。<br><li>当前命座："+`${lib.config.clsk_jswj.祀_mingzuo||0}`,"ext:错乱时空/祀.jpg"]],
+	       pack:'错乱时空',
+	       msg:'des:该武将暂未解锁，解锁条件：抽奖或商城',
+	   },
 	};
 	var character=lib.clsk_jswj_character;
 	for(var i in character){
@@ -9710,6 +9912,8 @@ Object.defineProperty(game, 'over', {
 	   凋灵_mingzuo:1,
 	   庄方宜:true,
 	   庄方宜_mingzuo:1,
+	   祀:true,
+	   祀_mingzuo:1,
 	},
     //皮肤
     game.cl_skin=["阿米娅","蕾缪安","SP惊蛰","星宫六喰","夜刀神十香","氷芽川四糸乃","SP姆西斯哈","陈千语","凋灵","蝶恋花·潘多拉","通灵始祖·究","无上神·无敌","新生迷迭香","无前吕布","颉","谋岁望"],
@@ -11083,6 +11287,13 @@ let finalOwner = owner;
           }
        }
     };
+	lib.element.player.cl_hasDebuff = function () {
+	     var list=["燃烧","寒冷","冻结","制裁","束缚","麻痹","流血","缴械","回复封锁"];
+		 for(var i of list){
+		     if(this.hasSkill(i))return true;
+		 }
+		 return false;
+	};
     lib.element.player.cl_xishoudebuff = function () {
     var next = game.createEvent("cl_xishoudebuff");
     next.player = this;          
@@ -11109,6 +11320,7 @@ let finalOwner = owner;
                player.removeSkill(i);
             }
         }
+        event.result = num;
         return num;
     };
 // ==============================
@@ -13424,6 +13636,64 @@ lib.gl_custom.cards.push(function(player,list){
             }
     lib.clsk_cl=[];
     game.import('character',function(lib,game,ui,get,ai,_status){
+    // 祀 · 成竹在胸：游龙特效（v1.4.1 导入包）
+    async function clskSiDragonDamage(player, target, amount = 1) {
+        const fx = lib.clskSiInk;
+        const speed = fx?.speed?.() ?? 0;
+        let linked = false;
+        try {
+            if (fx) {
+                linked = speed > 0;
+                // 只广播 player 引用和数字，不在客机端造成伤害。
+                game.broadcast(function (source, aim, rate) {
+                    lib.clskSiInk?.play(source, aim, rate, false, 1, true);
+                }, player, target, speed);
+                game.addVideo("skill", player, ["成竹在胸", [target.dataset.position, speed]]);
+                await fx.play(player, target, speed, false, 1, true);
+            }
+        } catch (err) {
+            console.warn("祀 · 游龙演出中断，继续结算", err);
+        }
+        if (!target?.isIn()) return;
+        const damage = target.damage(amount, player);
+        damage._triggered = null;
+        // 真正的子事件 ChangeHp 才是命中信号；被取消的伤害不触发墨爆。
+        if (linked && typeof damage.pushHandler === "function") {
+            damage.pushHandler("onNextChangeHp", function (change, option) {
+                if (option.state !== "begin" || change.num >= 0 || change.getParent().player !== change.player) return;
+                game.broadcastAll(function (aim) {
+                    lib.clskSiInk?.strike?.(aim);
+                }, change.player);
+            });
+        } else if (linked) {
+            lib.clskSiInk?.strike?.(target);
+        }
+        await damage;
+    }
+    // 祀 · 不许扫兴命座提升：巨龙横贯全屏，伤害只在主机端结算。
+    async function clskSiDragonSweep(player, targets, amount = 1) {
+        const fx = lib.clskSiInk;
+        const rate = fx?.speed?.() ?? 0;
+        const list = (Array.isArray(targets) ? targets : [targets]).filter(target => target && target !== player && target.isIn());
+        if (!list.length) return;
+        try {
+            if (fx) {
+                game.broadcast(function (source, rate) {
+                    lib.clskSiInk?.sweep(source, rate, false, 1, true);
+                }, player, rate);
+                game.addVideo("skill", player, ["不许扫兴_sweep", [rate]]);
+                await fx.sweep(player, rate, false, 1, true);
+            }
+        } catch (err) {
+            console.warn("祀 · 龙息演出中断，继续结算", err);
+        }
+        for (const target of list) {
+            if (!target?.isIn()) continue;
+            const damage = target.damage(amount, player);
+            damage._triggered = null;
+            await damage;
+        }
+    }
     var 错乱时空={
     name:'错乱时空',
     connect:true,
@@ -13921,7 +14191,10 @@ lib.gl_custom.cards.push(function(player,list){
             "谋岁望":["male","cl_sui",3,["棋劫","对弈","失气"],["des:生存能力：S，攻击强度：A，辅助能力：A，杂耍能力：A+"]],
             "谋岁望1":["male","cl_sui",3,["棋劫","对弈","失气"],["des:生存能力：S，攻击强度：A，辅助能力：A，杂耍能力：A+","unseen"]],
             "SP塔露拉":["female","wu",4,["我即火焰","阂断骤雪","日冕重烈"],["zhu","des:生存能力：S，攻击强度：S，辅助能力：A+，杂耍能力：A+"]],
-            "祀":["female","cl_sui",3,["乘兴起笔","河山共影"],["des:生存能力：C，攻击强度：C+，辅助能力：S，杂耍能力：A+"]],
+            "祀":["female","cl_sui",3,["乘兴起笔","河山共影","成竹在胸","不许扫兴"],["des:生存能力：C，攻击强度：C+，辅助能力：S，杂耍能力：A+。<br>该武将可提升命座。<br><li>一命效果：该武将解锁。<br><li>二命效果：技能【乘兴起笔】效果提升。<br><li>三命效果：技能【河山共影】效果提升。<br><li>四命效果：该武将初始体力与上限+1。<br><li>五命效果：技能【成竹在胸】效果提升。<br><li>六命效果：技能【不许扫兴】效果提升。<br><li>当前命座："+`${lib.config.clsk_jswj.祀_mingzuo||0}`]],
+			"祀1":["female","cl_sui",3,["乘兴起笔","河山共影","成竹在胸","不许扫兴"],["des:生存能力：C，攻击强度：C+，辅助能力：S，杂耍能力：A+。<br>该武将可提升命座。<br><li>一命效果：该武将解锁。<br><li>二命效果：技能【乘兴起笔】效果提升。<br><li>三命效果：技能【河山共影】效果提升。<br><li>四命效果：该武将初始体力与上限+1。<br><li>五命效果：技能【成竹在胸】效果提升。<br><li>六命效果：技能【不许扫兴】效果提升。<br><li>当前命座："+`${lib.config.clsk_jswj.祀_mingzuo||0}`,"unseen"]],
+			"祀2":["female","cl_sui",3,["乘兴起笔","河山共影","成竹在胸","不许扫兴"],["des:生存能力：C，攻击强度：C+，辅助能力：S，杂耍能力：A+。<br>该武将可提升命座。<br><li>一命效果：该武将解锁。<br><li>二命效果：技能【乘兴起笔】效果提升。<br><li>三命效果：技能【河山共影】效果提升。<br><li>四命效果：该武将初始体力与上限+1。<br><li>五命效果：技能【成竹在胸】效果提升。<br><li>六命效果：技能【不许扫兴】效果提升。<br><li>当前命座："+`${lib.config.clsk_jswj.祀_mingzuo||0}`,"unseen"]],
+			"祀3":["female","cl_sui",3,["乘兴起笔","河山共影","成竹在胸","不许扫兴"],["des:生存能力：C，攻击强度：C+，辅助能力：S，杂耍能力：A+。<br>该武将可提升命座。<br><li>一命效果：该武将解锁。<br><li>二命效果：技能【乘兴起笔】效果提升。<br><li>三命效果：技能【河山共影】效果提升。<br><li>四命效果：该武将初始体力与上限+1。<br><li>五命效果：技能【成竹在胸】效果提升。<br><li>六命效果：技能【不许扫兴】效果提升。<br><li>当前命座："+`${lib.config.clsk_jswj.祀_mingzuo||0}`,"unseen"]],
             //"图鉴注意事项":["none","none",0,[],["des:<font color=#f00>孩子们，注意了，在图鉴里使用切换皮肤后，游戏内武将的原皮会消失，需要在图鉴里切换会原皮才能复原，作者和豆包奋斗几个小时没能修好bug，已经认怂了，就这样吧。</font>","unseen","ext:错乱时空/源·天将士.jpg"]],
            //"测试":["none","qun",4,["D4C","平行世界"],["测试"]],
         },
@@ -50660,6 +50933,26 @@ else if (type == 'equip') {
                     return lib.config.clsk_jswj[player.name+'_mingzuo']>1;
                 },
                 content:function(){
+					if(player.name=="祀"){
+					           if(typeof lib.config.clsk_jswj.祀_mingzuo=="number"&&lib.config.clsk_jswj.祀_mingzuo>=2)game.broadcastAll(function (player) {
+					            lib.translate['乘兴起笔_info']+=`<br><li>命座强化：新增${get.poptip("寒冷附着_faq")}选项。`;
+					}, player);
+					          if(typeof lib.config.clsk_jswj.祀_mingzuo=="number"&&lib.config.clsk_jswj.祀_mingzuo>=3)game.broadcastAll(function (player) {
+					            lib.translate['河山共影_info']+=`<br><li>命座强化：弃牌改为(X-1)张牌。`;
+					}, player);
+					        if(typeof lib.config.clsk_jswj.祀_mingzuo=="number"&&lib.config.clsk_jswj.祀_mingzuo>=4){
+					           player.maxHp++;
+					           player.hp++;
+					        }
+					        if(typeof lib.config.clsk_jswj.祀_mingzuo=="number"&&lib.config.clsk_jswj.祀_mingzuo>=5)game.broadcastAll(function (player) {
+					                    lib.translate['成竹在胸_info']+=`<br><li>命座强化：还会摸与吸收层数等量的牌。`;
+					        }, player);
+					        if(typeof lib.config.clsk_jswj.祀_mingzuo=="number"&&lib.config.clsk_jswj.祀_mingzuo>=6)game.broadcastAll(function (player) {
+					            lib.translate['不许扫兴_info']+="<br><li>命座强化：新增选项：出牌阶段，可以消耗5个蓄力点对任意名角色造成一点神圣伤害。";
+					}, player);
+					        player.update();
+					}
+						   
                    if(player.name=="SP推进之王"){
                        if(typeof lib.config.clsk_jswj.SP推进之王_mingzuo=="number"&&lib.config.clsk_jswj.SP推进之王_mingzuo>=2)game.broadcastAll(function (player) {
                         lib.translate['无拘的锋芒_info']+="<br><li>命座强化：缴械状态的持续时间改为目标角色的回合结束后。";
@@ -51652,6 +51945,133 @@ shuffledCards.forEach(cardData => {
                        p.gain(game.createCard("棋子"));
                     }
                 },              
+            },
+            "wuqi_duanmiao": {
+                equipSkill:true,
+                forced:true,
+                mod:{
+                    attackFrom:function(from,to,current){
+                        return current-2;
+                    },
+                },
+                trigger:{
+                    source:"damageEnd",
+                },
+                usable:1,
+                filter:function(event,player){
+                    return event.card?.name==="sha"&&event.num>0&&event.player!==player&&player.countCards('he')>0&&player.countCards('h')<player.maxHp;
+                },
+                async content(event,trigger,player){
+                    const result=await player.chooseToDiscard(1,'he').set('prompt','断秒：弃置一张牌，将手牌摸至体力上限（至多摸三张）').set('ai',function(card){
+                        const me=_status.event.player;
+                        if(me.countCards('h')>=me.maxHp)return 0;
+                        return 5-get.value(card);
+                    }).forResult();
+                    if(!result?.bool)return;
+                    const need=Math.min(3,Math.max(0,player.maxHp-player.countCards('h')));
+                    if(need>0)await player.draw(need);
+                },
+            },
+            "wuqi_jinye": {
+                equipSkill:true,
+                trigger:{
+                    source:"damageEnd",
+                },
+                usable:1,
+                filter:function(event,player){
+                    return event.card?.name==="sha"&&event.num>0&&event.player?.isIn()&&player.countCards('he',{color:'black'})>0;
+                },
+                async content(event,trigger,player){
+                    const result=await player.chooseToDiscard(1,'he').set('filterCard',function(card){
+                        return get.color(card)==='black';
+                    }).set('prompt','烬夜：弃置一张黑色牌，令目标进入燃烧状态').set('ai',function(card){
+                        return 6-get.value(card);
+                    }).forResult();
+                    if(!result?.bool)return;
+                    if(trigger.player?.isIn())await trigger.player.cl_ranshao(player);
+                },
+                group:["wuqi_jinye_num"],
+                subSkill:{
+                    num:{
+                        trigger:{
+                            source:"damageBegin1",
+                        },
+                        forced:true,
+                        filter:function(event,player){
+                            return event.card?.name==='sha'&&event.player?.countCards('h')<=player.countCards('h');
+                        },
+                        content:function(event,trigger,player){
+                            trigger.num++;
+                        },
+                        sub:true,
+                        sourceSkill:"wuqi_jinye",
+                    },
+                },
+            },
+            "wuqi_huixiang": {
+                equipSkill:true,
+                trigger:{
+                    player:"damageEnd",
+                },
+                usable:1,
+                filter:function(event,player){
+                    return event.num>0&&!!event.source&&event.source!==player&&event.source.isIn()&&player.countCards('he')>0;
+                },
+                async content(event,trigger,player){
+                    const result=await player.chooseToDiscard(1,'he').set('prompt','回响：弃置一张牌，对伤害来源造成1点同属性伤害').set('ai',function(card){
+                        return 6-get.value(card);
+                    }).forResult();
+                    if(!result?.bool)return;
+                    if(result.cards?.[0]&&get.color(result.cards[0])==='black')await player.recover();
+                    const source=trigger.source;
+                    if(!source?.isIn())return;
+                    if(trigger.nature)await source.damage(1,player,trigger.nature);
+                    else await source.damage(1,player);
+                },
+            },
+            "wuqi_nilv": {
+                equipSkill:true,
+                trigger:{
+                    player:"loseAfter",
+                },
+                round:1,
+                filter:function(event,player){
+                    return player.hp>0&&player.countCards('h')===0;
+                },
+                async content(event,trigger,player){
+                    await player.draw(player.hp<=2?3:2);
+                },
+            },
+            "wuqi_yuzhongshen": {
+                equipSkill:true,
+                enable:"phaseUse",
+                usable:2,
+                filterTarget:function(card,player,target){
+                    return target!==player&&target.isIn();
+                },
+                async content(event,trigger,player){
+                    const target=event.target;
+                    if(!target?.isIn())return;
+                    await target.damage(1,player,"ice");
+                    player.addCharge(2);
+                },
+                ai:{
+                    order:10,
+                    result:{target:-1},
+                },
+                group:["wuqi_yuzhongshen_dying"],
+                subSkill:{
+                    dying:{
+                        trigger:{player:"dyingBegin"},
+                        forced:true,
+                        async content(event,trigger,player){
+                            await player.recover(1);
+                            await player.draw(2);
+                        },
+                        sub:true,
+                        sourceSkill:"wuqi_yuzhongshen",
+                    },
+                },
             },
             "_日常任务_杀一下":{
                  trigger:{
@@ -77292,7 +77712,7 @@ var b = player.storage.暴武maxHp !== undefined ? player.storage.暴武maxHp : 
         let hasRed = target.countCards("h", card => get.color(card) === "red") > 0;
 
         let choice = "选项一";
-        if (hasRed) {
+        if (target !== player && hasRed) {
             let res = await target.chooseControl("选项一", "选项二")
                 .set("prompt", "【对弈】：请选择一项")
                 .set("choiceList", [
@@ -77368,54 +77788,21 @@ var b = player.storage.暴武maxHp !== undefined ? player.storage.暴武maxHp : 
             enable: "phaseUse",
             usable: 1,
             filter(event, player) {
-                return game.hasPlayer(target => target !== player && target.hasSkill("棋劫") && player.canCompare(target));
+                return game.hasPlayer(target => target !== player && target.hasSkill("棋劫") && player.canCompare(target, false, true));
             },
             filterTarget(card, player, target) {
-                return target !== player && target.hasSkill("对弈") && player.canCompare(target);
+                return target !== player && target.hasSkill("对弈") && player.canCompare(target, false, true);
             },
             prompt: "你可以拥有技能【对弈】的角色进行一次拼点",
             async content(event, trigger, player) {
                 const target = event.target;
                 target.logSkill("对弈", player);
-                let resPindian = await player.chooseToCompare(target).forResult();
-                if (resPindian.winner) {
-                    let cards = [resPindian.player, resPindian.target].filterInD("d");
-                    if (cards.length < 2) {
-                        cards = [];
-                        if (resPindian.player_result && resPindian.player_result[0]) cards.push(resPindian.player_result[0]);
-                        if (resPindian.target_result && resPindian.target_result[0]) cards.push(resPindian.target_result[0]);
-                    }
-
-                    if (cards.length < 2) return;
-
-                    if (resPindian.winner === target) { 
-                        let maxCard = cards[0].number >= cards[1].number ? cards[0] : cards[1];
-                        game.broadcastAll(function(card) {
-                            if (get.color(card) !== "black") {
-                                card.suit = ["club", "spade"].randomGet();
-                            }
-                        }, maxCard);
-                        await player.addToExpansion(maxCard, player, "giveAuto").gaintag.add("黑子");
-                        player.addSkill("对弈_mark", true);
-                        player.markSkill("对弈_mark");
-                    } else { 
-                        for (let i = 0; i < cards.length; i++) {
-                            let card = cards[i];
-                            game.broadcastAll(function(card) {
-                                if (get.color(card) !== "red") {
-                                    card.suit = ["heart", "diamond"].randomGet();
-                                }
-                            }, card);
-                            let resTarget = await player.chooseTarget(`将${get.translation(card)}置于一名角色的武将牌上称为“白子”`, true).forResult();
-                            let targets = resTarget.targets;
-                            let t2 = (targets && targets.length) ? targets[0] : player;
-                            
-                            await t2.addToExpansion([card], player, "giveAuto").gaintag.add("白子");
-                            t2.addSkill("对弈_mark", true);
-                            t2.markSkill("对弈_mark");
-                        }
-                    }
+                if (target.countCards("h") === 0) {
+                    await target.draw(1);
                 }
+                let resPindian = await player.chooseToCompare(target).forResult();
+                if (resPindian.cancelled) return;
+                await player.draw(1);
             },
             ai: {
                 order: 1,
@@ -78577,6 +78964,7 @@ var b = player.storage.暴武maxHp !== undefined ? player.storage.暴武maxHp : 
               },
             },
              "河山共影":{
+			    audio:"ext:错乱时空/音频:2",
                 enable:"phaseUse",
                 nobracket:true,
                 filterTarget:function(card,player,target){
@@ -78611,6 +78999,151 @@ var b = player.storage.暴武maxHp !== undefined ? player.storage.暴武maxHp : 
                 });
     },
              },
+            "成竹在胸":{
+				audio:"ext:错乱时空/音频:2",
+                trigger:{
+                    global:"phaseEnd",
+                },
+                nobracket:true,
+                init:function(){
+                    if(lib.clskSiInk?.speed())lib.clskSiInk.prepare();
+                },
+                filter:function(event,player){
+                    return event.player!=player&&event.player.cl_hasDebuff();
+                },
+                async content(event,trigger,player){
+                    const target=trigger.player;
+                    if(!target?.isIn())return;
+                    const num=await target.cl_xishoudebuff(player).forResult();
+                    await clskSiDragonDamage(player,target,1);
+                    if(num>0)player.addCharge(num);
+					if(typeof lib.config.clsk_jswj.祀_mingzuo=="number"&&lib.config.clsk_jswj.祀_mingzuo>=5)player.draw(num);
+                },
+                video:function(source,data){
+                    const target=game.playerMap?.[data[0]];
+                    if(target)lib.clskSiInk?.play(source,target,data[1],false,_status.videoDuration||1);
+                },
+            },
+            "不许扫兴":{
+				audio:"ext:错乱时空/音频:1",
+                nobracket:true,
+                enable:"phaseUse",
+                chargeSkill:5,
+                filter:function(event,player){
+                    return player.countCharge()>=3&&game.hasPlayer(current=>current!=player&&current.isIn());
+                },
+                filterTarget:function(card,player,target){
+                    return target!=player&&target.isIn();
+                },
+                selectTarget:1,
+                init:function(player){
+                    player.storage.不许扫兴_targets=[];
+                    player.storage.不许扫兴_round=-1;
+                },
+                onremove:function(player){
+                    delete player.storage.不许扫兴_targets;
+                    delete player.storage.不许扫兴_round;
+                },
+                async content(event,trigger,player){
+                    player.removeCharge(3);
+                    const target=event.target;
+                    if(player.storage.不许扫兴_round!==game.roundNumber){
+                        player.storage.不许扫兴_round=game.roundNumber;
+                        player.storage.不许扫兴_targets=[];
+                    }
+                    if(!player.storage.不许扫兴_targets.includes(target)){
+                        player.storage.不许扫兴_targets.push(target);
+                    }
+                    player.logSkill("不许扫兴",target);
+                },
+                group:["不许扫兴_gain","不许扫兴_listen","不许扫兴_sweep"],
+                subSkill:{
+                    gain:{
+                        trigger:{
+                            global:"damageEnd",
+                        },
+                        forced:true,
+                        silent:true,
+                        filter:function(event){
+                            return event.nature!=undefined&&event.num>0;
+                        },
+                        content:function(){
+                            player.addCharge(1);
+                        },
+                        sub:true,
+                    },
+                    listen:{
+                        trigger:{
+                            player:["useCardAfter","respondAfter"],
+                        },
+                        forced:true,
+                        silent:true,
+                        filter:function(event,player){
+                            return player.storage.不许扫兴_round===game.roundNumber&&Array.isArray(player.storage.不许扫兴_targets)&&player.storage.不许扫兴_targets.some(current=>current?.isIn());
+                        },
+                        async content(event,trigger,player){
+                            const targets=player.storage.不许扫兴_targets.filter(current=>current?.isIn());
+                            for(const target of targets){
+                                if(!target.isIn())continue;
+                                const choices=["摸一张牌","获得1蓄力点","获得1通灵点","视为受到其自身造成的一点伤害"];
+                                const result=await target.chooseControl(choices).set("prompt","不许扫兴：请选择一项").set("ai",function(event,chooser){
+                                    if(chooser.getMaxCharge()>chooser.countCharge())return "获得1蓄力点";
+                                    if((chooser.gl_getMaxMp?.("cl_tongling")||0)>(chooser.gl_getMp?.("cl_tongling")||0))return "获得1通灵点";
+                                    return "摸一张牌";
+                                }).forResult();
+                                const choice=result?.control;
+                                if(!target.isIn())continue;
+                                if(choice==="摸一张牌"){
+                                    await target.draw(1);
+                                }else if(choice==="获得1蓄力点"){
+                                    target.addCharge(1);
+                                }else if(choice==="获得1通灵点"){
+                                    const mpEvent=target.gl_changeMp(1,"cl_tongling");
+                                    mpEvent.forceDie=true;
+                                    await mpEvent;
+                                }else if(choice==="视为受到其自身造成的一点伤害"){
+                                    await target.damage(1,target,"unreal");
+                                }
+                            }
+                        },
+                        sub:true,
+                    },
+                    sweep:{
+						audio:"ext:错乱时空/音频:2",
+                        enable:"phaseUse",
+                        nobracket:true,
+                        multitarget:true,
+                        selectTarget:[1,Infinity],
+                        filter:function(event,player){
+                            const level=lib.config.clsk_jswj?.祀_mingzuo;
+                            return typeof level=="number"&&level>=6&&player.countCharge()>=5&&game.hasPlayer(current=>current!=player&&current.isIn());
+                        },
+                        filterTarget:function(card,player,target){
+                            return target!=player&&target.isIn();
+                        },
+                        async content(event,trigger,player){
+                            player.removeCharge(5);
+                            const targets=(Array.isArray(event.targets)?event.targets:[event.target]).filter(target=>target&&target!=player&&target.isIn());
+                            if(!targets.length)return;
+                            await clskSiDragonSweep(player,targets,1);
+                        },
+                        video:function(source,data){
+                            lib.clskSiInk?.sweep(source,data?.[0]??1,false,_status.videoDuration||1);
+                        },
+                        ai:{
+                            order:8,
+                            result:{player:1},
+                        },
+                        sub:true,
+                    },
+                },
+                ai:{
+                    order:7.5,
+                    result:{
+                        player:1,
+                    },
+                },
+            },
             "斩落众神头颅的那片废墟":{
    ronghe:function(player,card, log, init) {
     if (init !== false) {
@@ -85746,7 +86279,7 @@ var b = player.storage.暴武maxHp !== undefined ? player.storage.暴武maxHp : 
             "棋劫_faq_info":"黑子的数量减去白子的数量。",
             "棋劫_shadow_tag":"棋劫",
             "对弈":"对弈",
-            "对弈_info":`①一名角色回合开始时，你令其选择一项：1.将一张黑色牌置于其武将牌上称为“黑子”，否则其将牌堆顶两张牌置于武将牌上为“黑子”。2.流失一点体力并将一张红色牌置于一名角色的武将牌上为“白子”，然后摸一张牌<br>②其他角色出牌阶段限1次，其可以与你进行一次拼点，若你赢，你将点数大的牌置于其武将牌称为“黑子”；若你输，其将这两张牌置于一名角色的武将牌上称为“白子”。（可以将两张分别置于不同的角色上）`,
+            "对弈_info":`①一名角色回合开始时，你令其选择一项：1.将一张黑色牌置于其武将牌上称为“黑子”，否则其将牌堆顶两张牌置于武将牌上为“黑子”。2.流失一点体力并将一张红色牌置于一名角色的武将牌上为“白子”，然后摸一张牌。若该角色为你，则只能选择选项一。<br>②其他角色出牌阶段限1次，其可以与你进行一次拼点，与你拼点的人摸一张牌。你没有手牌也可以被拼点；当你在没有手牌时被拼点了，你摸一张牌用作拼点。`,
             "失气":"失气",
             "失气_info":`锁定技，“黑子”均视为黑色牌，“白子”均视为红色牌，当一枚棋子落下或失去后，对那名武将进行一次${get.poptip('提子_faq')}`,
             "失气_faq":"失气",
@@ -85775,6 +86308,16 @@ var b = player.storage.暴武maxHp !== undefined ? player.storage.暴武maxHp : 
             "麻痹附着_info": "",
             "状态过载_faq":"过载",
             "状态过载_faq_info":`流失一点体力令对应状态的持续回合+1。`,
+            "乘兴起笔":"乘兴起笔",
+            "乘兴起笔_info":`你造成伤害前，可以取消之并为对方附加${get.poptip('寒冷附着_faq')}或${get.poptip('灼热附着_faq')}。`,
+            "河山共影":"河山共影",
+            "河山共影_info":`出牌阶段，你可以选择一名其他角色并弃置X张牌，召唤一个“墨魂”。“墨魂”受到伤害或<a class='cl_soul' onclick="javascript:window.cl_souldamage();">灵魂伤害</a>、流失体力或<a class='cl_soul' onclick="javascript:window.cl_soulhp();">灵魂体力</a>、陷入异常状态时，其对应的角色执行相同的效果，若效果为“造成伤害”，伤害类型附带“神圣”。（X为目标当前<a class='cl_soul' onclick="javascript:window.cl_soulhp();">灵魂体力</a>，至多为4）`,
+            "成竹在胸":"成竹在胸",
+            "成竹在胸_info":"处于异常状态的其他角色回合结束时，你可以解除其所有异常状态并对其造成一点神圣伤害，然后你获得X个蓄力点。（X为你本次解除的其异常状态剩余回合数/层数之和）",
+            "不许扫兴":"不许扫兴",
+            "不许扫兴_info":"蓄力技（0/5），有角色受到属性伤害时你获得一个蓄力点。●出牌阶段，你可以消耗3个蓄力点选择一名其他角色，直到下轮开始前，你使用或打出牌结算完成后，这些角色选择一项：1.摸一张牌。2.获得1蓄力点。3.获得1通灵点。4.其视为受到其自身造成的一点伤害",
+            "不许扫兴_sweep":"不许扫兴·龙息",
+            "不许扫兴_sweep_info":"命座提升：出牌阶段，你可以消耗5个蓄力点，对任意名其他角色造成一点神圣伤害。",
             "谶": "谶",
             "谶_info": "",
             "夺炁_card":"不计入次数",
@@ -85850,6 +86393,16 @@ var b = player.storage.暴武maxHp !== undefined ? player.storage.暴武maxHp : 
             "wuqi_guzhou_info":"体力与体力上限+3，出牌阶段限2次，你可以对一名其他角色造成一点雷电伤害并弃置其一张牌。",
             "wuqi_wangdeqipan":"望的棋盘",
             "wuqi_wangdeqipan_info":"游戏开始时，所有角色获得两张“棋子”。",
+            "wuqi_duanmiao":"断秒",
+            "wuqi_duanmiao_info":"装备后，你的攻击范围+2。每回合限1次，当你使用【杀】造成伤害后，你可以弃置一张牌，将手牌摸至体力上限（至多摸三张）。",
+            "wuqi_jinye":"烬夜",
+            "wuqi_jinye_info":"装备后，你的【杀】造成伤害时，若目标的手牌数不大于你，此伤害+1。每回合限1次，当你使用【杀】造成伤害后，你可以弃置一张黑色牌，令目标进入燃烧状态。",
+            "wuqi_huixiang":"回响",
+            "wuqi_huixiang_info":"装备后，每回合限1次，当你受到其他角色造成的伤害后，你可以弃置一张牌，对伤害来源造成1点同属性伤害。若你以此法弃置的牌为黑色，你回复1点体力。",
+            "wuqi_nilv":"逆旅",
+            "wuqi_nilv_info":"装备后，每轮限1次，当你失去最后的手牌后，你可以摸两张牌。若你的体力值不大于2，改为摸三张牌。",
+            "wuqi_yuzhongshen":"玉中身",
+            "wuqi_yuzhongshen_info":"装备后，当你进入濒死状态时，你回复1点体力并摸两张牌；出牌阶段限2次，你可以对一名其他角色造成1点冰属性伤害并获得2个蓄力点。",
            "_xieyingqianghua":"邪影强化",
            "_xieyingqianghua_info":"undefined",
            "_rarebattle":"精英作战",
